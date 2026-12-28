@@ -2,11 +2,16 @@
 // a shared scale and one crosshair for all of them.
 import { h, svg } from './dom.js';
 
-const TICKS = [10, 100, 1000];
+const TICKS = [0, 0.5, 1]; // Fractions of the scale
 const HOUR = 3600e3;
 
-// Logarithmic, so light traffic is visible on a gigabit link.
-const height = (mbps) => Math.min(1, Math.log10(1 + mbps) / 3);
+// The top of the scale: the first of 1, 2, 5, 10, 20, 50… that fits the peak.
+// It never goes below 1 Mbps, so background noise does not look like traffic.
+function ceiling(peak) {
+  for (let power = 1; ; power *= 10) {
+    for (const step of [1, 2, 5]) if (!(peak > step * power)) return step * power;
+  }
+}
 
 export class History {
   constructor(tooltip) {
@@ -23,25 +28,23 @@ export class History {
     const now = Date.now();
     this.samples.push({ at: now, rates: rates || null });
     while (this.samples[0].at < now - HOUR) this.samples.shift();
-    this.charts.forEach((chart) => this.draw(chart));
+    this.draw();
   }
 
   clear() { this.samples = []; this.charts.clear(); this.leave(); }
 
   chart(name) {
-    const lines = [svg('line', { class: 'base', x1: 0, x2: 1000, y1: 100, y2: 100 }),
-      ...TICKS.map((t) => svg('line', { x1: 0, x2: 1000, y1: 100 - 100 * height(t), y2: 100 - 100 * height(t) }))];
+    const lines = TICKS.map((t) => svg('line', { class: t ? '' : 'base', x1: 0, x2: 1000, y1: 100 - 100 * t, y2: 100 - 100 * t }));
+    const labels = TICKS.map((t) => h('span', { style: `bottom:${100 * t}%` }));
     const tx = svg('path', { class: 'tx' }), rx = svg('path', { class: 'rx' });
     const cursor = h('div', { class: 'cursor', hidden: true });
     const box = h('div', { class: 'chart' },
       svg('svg', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, ...lines, tx, rx), cursor);
     box.addEventListener('pointermove', (event) => this.hover(event, name, box));
     box.addEventListener('pointerleave', () => this.leave());
-    const chart = { name, rx, tx, cursor };
-    this.charts.set(name, chart);
-    this.draw(chart);
-    return [h('div', { class: 'ticks', 'aria-hidden': 'true' },
-      ...TICKS.map((t) => h('span', { style: `bottom:${100 * height(t)}%` }, t))), box];
+    this.charts.set(name, { name, rx, tx, cursor, labels });
+    this.draw();
+    return [h('div', { class: 'ticks', 'aria-hidden': 'true' }, ...labels), box];
   }
 
   visible() {
@@ -51,17 +54,25 @@ export class History {
 
   x(at, end) { return 1000 * (1 - (end - at) / this.span); }
 
-  draw({ name, rx, tx }) {
+  draw() {
     const { end, samples } = this.visible();
-    [rx, tx].forEach((path, i) => {
-      let d = '', pen = 'M';
-      for (const { at, rates } of samples) {
-        if (!rates) { pen = 'M'; continue; }
-        d += `${pen}${this.x(at, end).toFixed(1)} ${(100 - 100 * height(rates[name][i])).toFixed(1)}`;
-        pen = 'L';
-      }
-      path.setAttribute('d', d);
-    });
+    let peak = 0;
+    for (const { rates } of samples) {
+      for (const pair of Object.values(rates ?? {})) peak = Math.max(peak, ...pair);
+    }
+    const top = ceiling(peak);
+    for (const { name, rx, tx, labels } of this.charts.values()) {
+      TICKS.forEach((t, i) => { labels[i].textContent = t * top; });
+      [rx, tx].forEach((path, i) => {
+        let d = '', pen = 'M';
+        for (const { at, rates } of samples) {
+          if (!rates) { pen = 'M'; continue; }
+          d += `${pen}${this.x(at, end).toFixed(1)} ${(100 - 100 * rates[name][i] / top).toFixed(1)}`;
+          pen = 'L';
+        }
+        path.setAttribute('d', d);
+      });
+    }
   }
 
   hover(event, name, box) {

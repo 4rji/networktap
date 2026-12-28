@@ -53,7 +53,7 @@ The keys are the same as in the terminal:
 
 ![List of captures with download buttons](screenshots/captures.png)
 
-The charts use a logarithmic scale, so light traffic is visible on a gigabit link. Move the pointer over them to read a value. If the connection drops, the app connects again by itself.
+The scale of the charts follows the traffic: its top adapts to the highest rate on screen (1, 2, 5, 10, 20, 50… Mbps) and is the same for all the interfaces, so you can compare them. Move the pointer over them to read a value. If the connection drops, the app connects again by itself.
 
 > Captures can contain passwords. Downloaded files are readable only by you.
 
