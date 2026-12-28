@@ -1,0 +1,18 @@
+[Unit]
+Description=WireLens - bring up bridge interfaces and mon0
+After=openvswitch-switch.service
+Requires=openvswitch-switch.service
+PartOf=openvswitch-switch.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=ip link set enp2s0 up
+ExecStart=ip link set enp3s0 up
+ExecStart=ip link set br-tap up
+ExecStart=ip link set mon0 up
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

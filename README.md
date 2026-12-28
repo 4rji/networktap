@@ -34,6 +34,76 @@ Reference hardware used for this build.
 | `sda2` | 214.7 GiB | `/` |
 | `sda3` | 7.9 GiB | swap |
 
+## Quick Install
+
+Scripted version of the phases below. Install Debian first ([Phase 1, step 1](#1-install-debian)) and connect the cables:
+
+| Physical Port | Interface | Connect to |
+|---|---|---|
+| 1 | `enp1s0` | Management network (SSH) |
+| 2 | `enp2s0` | Monitored device |
+| 3 | `enp3s0` | Router or switch |
+
+If your interfaces have different names, change them in `scripts/` and `systemd/` before starting.
+
+### Step 0 — Download the Repository
+
+```bash
+sudo apt install -y git
+git clone https://github.com/4rji/networktap.git
+cd networktap
+```
+
+### Step 1 — Install Dependencies
+
+```bash
+sudo ./scripts/01-install-dependencies.sh
+```
+
+### Step 2 — Create the Bridge
+
+```bash
+sudo ./scripts/02-setup-bridge.sh
+```
+
+Check that the monitored device still has network access before continuing.
+
+### Step 3 — Create the Mirror
+
+```bash
+sudo ./scripts/03-setup-mirror.sh
+sudo tcpdump -ni mon0 -c 20
+```
+
+### Step 4 — Keep the Interfaces Up After Reboot
+
+```bash
+sudo ./scripts/04-install-network-service.sh
+systemctl status wirelens-net --no-pager
+```
+
+### Step 5 — Start Recording
+
+```bash
+sudo ./scripts/05-install-capture.sh
+systemctl status wirelens-capture --no-pager
+sudo ls -lh /var/lib/wirelens/captures/
+```
+
+### Repository Files
+
+| File | Purpose |
+|---|---|
+| `scripts/01-install-dependencies.sh` | Installs packages and enables services |
+| `scripts/02-setup-bridge.sh` | Creates `br-tap` with `enp2s0` and `enp3s0` |
+| `scripts/03-setup-mirror.sh` | Creates `mon0` and the local mirror |
+| `scripts/04-install-network-service.sh` | Installs `wirelens-net.service` |
+| `scripts/05-install-capture.sh` | Installs continuous capture and cleanup |
+| `scripts/wirelens-prune` | Deletes the oldest captures above 150 GB |
+| `systemd/` | Service and timer units used by the scripts |
+
+The following phases explain the same installation manually, command by command.
+
 ## Phase 1 — System Preparation
 
 ### Hardware Requirements
@@ -72,6 +142,7 @@ sudo apt full-upgrade -y
 sudo apt install -y \
     openvswitch-switch \
     wireshark-common \
+    tshark \
     tcpdump \
     ethtool \
     iproute2 \
@@ -206,6 +277,247 @@ sudo ovs-vsctl --if-exists del-br br-tap
 
 This interrupts traffic between the monitored endpoint and the upstream network. The management interface remains independent.
 
+## Phase 3 — Traffic Mirroring
+
+In the commands below, replace `ENDPOINT_IP` with the IP address of the monitored device.
+
+### 1. Verify Traffic Across the Bridge
+
+Run this on WireLens, then ping an external address from the monitored device:
+
+```bash
+sudo tcpdump -ni any icmp and host ENDPOINT_IP
+```
+
+Each packet must appear twice: once entering `enp2s0` or `enp3s0`, and once leaving through the other port.
+
+### 2. Create the Local Monitoring Interface
+
+```bash
+sudo ovs-vsctl --may-exist add-port br-tap mon0 \
+    -- set Interface mon0 type=internal
+
+sudo ip link set mon0 up
+```
+
+### 3. Disable IPv6 on the Monitoring Interface
+
+`mon0` must exist before applying this setting.
+
+```bash
+echo 'net.ipv6.conf.mon0.disable_ipv6 = 1' \
+    | sudo tee -a /etc/sysctl.d/99-wirelens.conf
+
+sudo sysctl -p /etc/sysctl.d/99-wirelens.conf
+```
+
+### 4. Configure Local Traffic Mirroring
+
+Run this command only once. Check for an existing mirror first with `sudo ovs-vsctl list Mirror`.
+
+```bash
+sudo ovs-vsctl \
+    -- --id=@p2 get Port enp2s0 \
+    -- --id=@p3 get Port enp3s0 \
+    -- --id=@mon get Port mon0 \
+    -- --id=@m create Mirror name=mirror-local \
+       select-src-port=@p2,@p3 output-port=@mon \
+    -- add Bridge br-tap mirrors @m
+```
+
+Only incoming traffic from both ports is selected, so forwarded packets are not duplicated.
+
+### 5. Verify Mirrored Traffic
+
+```bash
+sudo ovs-vsctl list Mirror
+ip -s link show mon0
+sudo tcpdump -ni mon0 -c 20
+```
+
+Limit the output to the monitored device:
+
+```bash
+sudo tcpdump -ni mon0 -c 20 host ENDPOINT_IP
+```
+
+Each packet must appear only once. Broadcast and multicast traffic from the network is also captured.
+
+### 6. Keep Interfaces Up After Reboot
+
+Open vSwitch restores the bridge, `mon0` and the mirror on boot, but not the state of the interfaces. This service brings them up:
+
+```bash
+sudo tee /etc/systemd/system/wirelens-net.service >/dev/null <<'EOF'
+[Unit]
+Description=WireLens - bring up bridge interfaces and mon0
+After=openvswitch-switch.service
+Requires=openvswitch-switch.service
+PartOf=openvswitch-switch.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=ip link set enp2s0 up
+ExecStart=ip link set enp3s0 up
+ExecStart=ip link set br-tap up
+ExecStart=ip link set mon0 up
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now wirelens-net
+```
+
+Reboot, then verify:
+
+```bash
+systemctl status wirelens-net --no-pager
+ip -br link
+sudo ovs-vsctl list Mirror
+sudo tcpdump -ni mon0 -c 5
+```
+
+## Phase 4 — Automated Packet Capture
+
+> Captures contain private network traffic. Only monitor devices you are authorized to monitor, and never commit capture files to this repository.
+
+### 1. Test a Manual Capture
+
+```bash
+sudo mkdir -p /var/lib/wirelens/captures
+sudo chmod 700 /var/lib/wirelens/captures
+sudo dumpcap -i mon0 -a duration:30 -w /var/lib/wirelens/captures/test.pcapng
+```
+
+### 2. Create the Capture Service
+
+A new file starts every hour, or earlier if the current one reaches 500 MB.
+
+```bash
+sudo tee /etc/systemd/system/wirelens-capture.service >/dev/null <<'EOF'
+[Unit]
+Description=WireLens - continuous capture on mon0
+After=wirelens-net.service
+Requires=wirelens-net.service
+
+[Service]
+ExecStart=/usr/bin/dumpcap -q -i mon0 -b filesize:500000 -b interval:3600 -w /var/lib/wirelens/captures/wirelens.pcapng
+UMask=0077
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+### 3. Create the Cleanup Script
+
+Deletes the oldest captures when the total exceeds 150 GB.
+
+```bash
+sudo tee /usr/local/sbin/wirelens-prune >/dev/null <<'EOF'
+#!/usr/bin/env bash
+# Delete the oldest captures when the total exceeds the limit.
+set -euo pipefail
+dir=${1:-/var/lib/wirelens/captures}
+max=${2:-150000000000}
+
+list=$(find "$dir" -maxdepth 1 -type f -name 'wirelens_*.pcapng' -printf '%T@ %s %p\n' | sort -n)
+[[ -n $list ]] || exit 0
+total=$(awk '{s += $2} END {printf "%.0f", s}' <<<"$list")
+
+# The last line is the file being written: never delete it.
+while read -r _ size file; do
+    ((total > max)) || break
+    rm -- "$file"
+    total=$((total - size))
+    echo "Deleted: $file"
+done < <(sed '$d' <<<"$list")
+EOF
+sudo chmod 755 /usr/local/sbin/wirelens-prune
+```
+
+### 4. Schedule the Cleanup
+
+```bash
+sudo tee /etc/systemd/system/wirelens-prune.service >/dev/null <<'EOF'
+[Unit]
+Description=WireLens - delete old captures
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wirelens-prune
+EOF
+
+sudo tee /etc/systemd/system/wirelens-prune.timer >/dev/null <<'EOF'
+[Unit]
+Description=WireLens - periodic capture cleanup
+
+[Timer]
+OnCalendar=*:0/5
+
+[Install]
+WantedBy=timers.target
+EOF
+```
+
+### 5. Enable and Verify
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now wirelens-capture.service wirelens-prune.timer
+```
+
+```bash
+systemctl status wirelens-capture --no-pager
+systemctl list-timers wirelens-prune.timer --no-pager
+sudo ls -lh /var/lib/wirelens/captures/
+df -h /
+```
+
+Pause or resume recording:
+
+```bash
+sudo systemctl stop wirelens-capture
+sudo systemctl start wirelens-capture
+```
+
+### 6. Review Captures
+
+Select the most recent capture:
+
+```bash
+f=$(sudo sh -c 'ls -t /var/lib/wirelens/captures/wirelens_*.pcapng | head -1')
+```
+
+Conversations and protocols:
+
+```bash
+sudo tshark -r "$f" -q -z conv,ip | head -30
+sudo tshark -r "$f" -q -z io,phs
+```
+
+Most requested domains, by DNS and by HTTPS:
+
+```bash
+sudo tshark -r "$f" -Y "dns.flags.response == 0" -T fields -e dns.qry.name | sort | uniq -c | sort -rn | head -20
+sudo tshark -r "$f" -Y "tls.handshake.extensions_server_name" -T fields -e tls.handshake.extensions_server_name | sort | uniq -c | sort -rn | head -20
+```
+
+Traffic of the monitored device:
+
+```bash
+sudo tshark -r "$f" -Y "ip.addr == ENDPOINT_IP" | tail -20
+```
+
+A warning about a truncated file is normal if it is still being written.
+
 ## Implementation Status
 
 | Phase | Status |
@@ -214,11 +526,13 @@ This interrupts traffic between the monitored endpoint and the upstream network.
 | Hardware Identification | ✅ Completed |
 | Dependency Installation | ✅ Completed |
 | Bridge Creation | ✅ Completed |
-| DHCP Passthrough Validation | 🟡 Pending |
-| Persistent Interface Configuration | 🟡 Pending |
-| Traffic Mirroring | ⏳ Planned |
-| Automated PCAP Recording | ⏳ Planned |
-| Storage Rotation | ⏳ Planned |
+| DHCP Passthrough | ✅ Validated |
+| Gigabit Full-Duplex Connectivity | ✅ Validated |
+| Local Traffic Mirroring | ✅ Completed |
+| Physical Traffic Mirroring | 🟡 Pending |
+| Persistent Interface Configuration | ✅ Completed |
+| Automated PCAP Recording | ✅ Completed |
+| Storage Rotation | ✅ Completed |
 | Performance Benchmarking | ⏳ Planned |
 
-> Open vSwitch stores bridge configuration persistently in its database. Interface activation, IP configuration and forwarding behavior must still be verified after reboot.
+> Open vSwitch stores bridge configuration persistently in its database. Interface activation is handled by `wirelens-net.service`.

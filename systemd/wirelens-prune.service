@@ -1,0 +1,6 @@
+[Unit]
+Description=WireLens - delete old captures
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wirelens-prune

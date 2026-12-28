@@ -1,0 +1,8 @@
+[Unit]
+Description=WireLens - periodic capture cleanup
+
+[Timer]
+OnCalendar=*:0/5
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=WireLens - continuous capture on mon0
+After=wirelens-net.service
+Requires=wirelens-net.service
+
+[Service]
+ExecStart=/usr/bin/dumpcap -q -i mon0 -b filesize:500000 -b interval:3600 -w /var/lib/wirelens/captures/wirelens.pcapng
+UMask=0077
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

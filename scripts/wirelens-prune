@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Delete the oldest captures when the total exceeds the limit.
+set -euo pipefail
+dir=${1:-/var/lib/wirelens/captures}
+max=${2:-150000000000}
+
+list=$(find "$dir" -maxdepth 1 -type f -name 'wirelens_*.pcapng' -printf '%T@ %s %p\n' | sort -n)
+[[ -n $list ]] || exit 0
+total=$(awk '{s += $2} END {printf "%.0f", s}' <<<"$list")
+
+# The last line is the file being written: never delete it.
+while read -r _ size file; do
+    ((total > max)) || break
+    rm -- "$file"
+    total=$((total - size))
+    echo "Deleted: $file"
+done < <(sed '$d' <<<"$list")
