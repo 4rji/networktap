@@ -1,4 +1,4 @@
-# WireLens for Mac
+# <img src="build/appicon.png" width="56" align="center" alt=""> WireLens for Mac
 
 The [`wirelens`](../scripts/wirelens) dashboard as a desktop app. It runs on your Mac and controls the WireLens server over SSH.
 
@@ -13,11 +13,12 @@ On the Mac, install [Go](https://go.dev/dl/) 1.26 or later and the Xcode command
 ```bash
 git clone https://github.com/4rji/networktap.git
 cd networktap/app
-go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.6 build
-cp -R build/bin/WireLens.app /Applications/
+./build.sh install
 ```
 
-Add `-platform darwin/universal` to `build` for an app that works on both Apple silicon and Intel. It needs macOS 13 or later.
+The script checks the requirements, builds the app for Apple silicon and Intel, and copies it to `/Applications`, replacing the previous version. Without `install`, it only leaves it in `build/bin`. The app needs macOS 13 or later.
+
+To change the icon, replace `build/appicon.png` (1024 × 1024) and build again.
 
 The first time it connects, macOS asks for access to the local network. If you refuse, the server looks unreachable: allow it in System Settings > Privacy & Security > Local Network.
 
@@ -77,4 +78,4 @@ WIRELENS_LAB=127.0.0.1:2222 go test ./lab
 docker rm -f wirelens-lab-2222
 ```
 
-To develop on Linux, install `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`, and add `-tags webkit2_41` to `build`. The screenshots were taken there, connected to the lab.
+To develop on Linux, install `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`, and run `go run github.com/wailsapp/wails/v2/cmd/wails@v2.17.6 build -tags webkit2_41`. The screenshots were taken there, connected to the lab.
