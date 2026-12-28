@@ -99,6 +99,13 @@ sudo ./scripts/06-setup-external-mirror.sh
 
 > Connect only a computer to port 4. Connecting it to a switch or router would send the copied traffic back into the network.
 
+### Step 7 — Install the Dashboard
+
+```bash
+sudo ./scripts/07-install-dashboard.sh
+wirelens
+```
+
 ### Repository Files
 
 | File | Purpose |
@@ -109,6 +116,8 @@ sudo ./scripts/06-setup-external-mirror.sh
 | `scripts/04-install-network-service.sh` | Installs `wirelens-net.service` |
 | `scripts/05-install-capture.sh` | Installs continuous capture and cleanup |
 | `scripts/06-setup-external-mirror.sh` | Mirrors the traffic to `enp4s0` (optional) |
+| `scripts/07-install-dashboard.sh` | Installs the `wirelens` command |
+| `scripts/wirelens` | Terminal dashboard |
 | `scripts/wirelens-prune` | Deletes the oldest captures above 150 GB |
 | `systemd/` | Service and timer units used by the scripts |
 
@@ -590,6 +599,30 @@ sudo tshark -r "$f" -Y "ip.addr == ENDPOINT_IP" | tail -20
 
 A warning about a truncated file is normal if it is still being written.
 
+## Dashboard
+
+`wirelens` shows the interfaces, live traffic, services, capture files and disk usage. It asks for `sudo` when needed.
+
+```bash
+wirelens              # dashboard, updated every 5 seconds
+wirelens -i 10        # update every 10 seconds
+wirelens status       # print the status once
+wirelens help         # tcpdump, tshark and termshark examples
+```
+
+| Key | Action |
+|---|---|
+| `1` | Turn recording to disk on or off |
+| `2` | Turn the local copy (`mon0`) on or off. Turning it off also stops recording |
+| `3` | Turn the physical port (`enp4s0`) on or off |
+| `4` | Turn automatic cleanup on or off |
+| `c` | List captures and show commands for the selected file |
+| `h` | Show traffic commands |
+| `r` | Refresh now |
+| `q` | Back or quit |
+
+Changes ask for confirmation and remain after a reboot. The bridge cannot be turned off here, because that would disconnect the monitored device.
+
 ## Implementation Status
 
 | Phase | Status |
@@ -601,10 +634,11 @@ A warning about a truncated file is normal if it is still being written.
 | DHCP Passthrough | ✅ Validated |
 | Gigabit Full-Duplex Connectivity | ✅ Validated |
 | Local Traffic Mirroring | ✅ Completed |
-| Physical Traffic Mirroring | 🟡 Configured, analyzer test pending |
+| Physical Traffic Mirroring | ✅ Completed |
 | Persistent Interface Configuration | ✅ Completed |
 | Automated PCAP Recording | ✅ Completed |
 | Storage Rotation | ✅ Completed |
+| Terminal Dashboard | ✅ Completed |
 | Performance Benchmarking | ⏳ Planned |
 
 > Open vSwitch stores bridge configuration persistently in its database. Interface activation is handled by `wirelens-net.service`.

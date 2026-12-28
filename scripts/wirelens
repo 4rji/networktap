@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""WireLens dashboard: status, on/off switches and traffic commands."""
+import argparse
+import curses
+import json
+import locale
+import math
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+BRIDGE = "br-tap"
+ENDPOINT, UPLINK, MONITOR, EXTERNAL = "enp2s0", "enp3s0", "mon0", "enp4s0"
+INTERFACES = [("enp1s0", "SSH"), (ENDPOINT, "Endpoint"), (UPLINK, "Router"),
+              (MONITOR, "Copy"), (EXTERNAL, "Analyzer")]
+CAPTURE_DIR = "/var/lib/wirelens/captures"
+CAPTURE_LIMIT = 150_000_000_000  # Same limit as wirelens-prune
+CAPTURE_UNIT = "wirelens-capture.service"
+PRUNE_TIMER = "wirelens-prune.timer"
+PRUNE_UNIT = "wirelens-prune.service"
+SYS_NET = "/sys/class/net"
+SYSCTL_FILE = "/etc/sysctl.d/99-wirelens.conf"
+DROPIN = "/etc/systemd/system/wirelens-net.service.d/external-mirror.conf"
+WIDTH = 76  # Fits an 80x24 terminal
+
+GREEN, RED, YELLOW, GRAY, TITLE, SELECTED = "green", "red", "yellow", "gray", "title", "selected"
+ANSI = {GREEN: "\033[32m", RED: "\033[31m", YELLOW: "\033[33m", GRAY: "\033[90m",
+        TITLE: "\033[1;36m", SELECTED: "\033[7m"}
+STATES = {"on": ("● ACTIVE", GREEN), "off": ("○ OFF", GRAY), "failed": ("● FAILED", RED),
+          "stopped": ("● STOPPED", RED), "missing": ("○ NOT INSTALLED", GRAY)}
+
+
+class ActionError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- system
+
+def run(*cmd):
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: command not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]}: timed out"
+
+
+def must(*cmd):
+    code, out, err = run(*cmd)
+    if code:
+        lines = (err or out).strip().splitlines()
+        raise ActionError(lines[-1] if lines else f"{cmd[0]} failed ({code})")
+    return out
+
+
+def read(path, default=""):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:  # Also raised when reading carrier on a disabled interface
+        return default
+
+
+def unit(name):
+    out = run("systemctl", "show", name, "-p",
+              "LoadState,ActiveState,SubState,UnitFileState,ActiveEnterTimestamp,NextElapseUSecRealtime")[1]
+    info = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    active = info.get("ActiveState")
+    if info.get("LoadState") != "loaded":
+        state = "missing"
+    elif active == "failed" or info.get("SubState") == "auto-restart":
+        state = "failed"
+    elif active in ("active", "activating", "reloading"):
+        state = "on"
+    else:
+        state = "stopped" if info.get("UnitFileState") == "enabled" else "off"
+    return state, info
+
+
+def clock(stamp):
+    """'Sun 2026-12-27 20:40:00 CST' -> '20:40', with the date if it is not today."""
+    parts = stamp.split()
+    if len(parts) < 3:
+        return "-"
+    return parts[2][:5] if parts[1] == time.strftime("%Y-%m-%d") else f"{parts[1]} {parts[2][:5]}"
+
+
+def mirrors():
+    """Mirror name -> copied packets, or None if Open vSwitch does not answer."""
+    code, out, _ = run("ovs-vsctl", "--timeout=5", "--format=json", "--columns=name,statistics", "list", "Mirror")
+    if code:
+        return None
+    result = {}
+    try:
+        table = json.loads(out) if out.strip() else {"headings": [], "data": []}
+        for row in table["data"]:
+            item = dict(zip(table["headings"], row))
+            result[item["name"]] = dict(item["statistics"][1]).get("tx_packets", 0)
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    return result
+
+
+def current_mirrors():
+    found = mirrors()
+    if found is None:
+        raise ActionError("Open vSwitch is not responding")
+    return found
+
+
+def captures():
+    """Recorded files, newest first: (name, size, mtime)."""
+    files = []
+    try:
+        for entry in os.scandir(CAPTURE_DIR):
+            if entry.name.endswith((".pcapng", ".pcap")):
+                try:
+                    st = entry.stat()
+                except FileNotFoundError:  # Deleted by the cleanup meanwhile
+                    continue
+                files.append((entry.name, st.st_size, st.st_mtime))
+    except OSError:
+        pass
+    return sorted(files, key=lambda f: f[2], reverse=True)
+
+
+def link(name):
+    if not os.path.isdir(f"{SYS_NET}/{name}"):
+        return "MISSING", RED
+    if not int(read(f"{SYS_NET}/{name}/flags", "0"), 16) & 1:
+        return "DOWN", RED
+    if read(f"{SYS_NET}/{name}/carrier", "0") != "1":
+        return "NO CABLE", YELLOW
+    return "UP", GREEN
+
+
+class Collector:
+    def __init__(self):
+        self.previous = {}
+
+    def rates(self, name):
+        now = time.monotonic()
+        base = f"{SYS_NET}/{name}/statistics"
+        rx, tx = (int(read(f"{base}/{d}_bytes", "0")) for d in ("rx", "tx"))
+        old = self.previous.get(name)
+        self.previous[name] = (now, rx, tx)
+        if not old or now <= old[0]:
+            return 0.0, 0.0
+        return tuple(max(0, new - prev) * 8 / 1e6 / (now - old[0]) for new, prev in ((rx, old[1]), (tx, old[2])))
+
+    def collect(self):
+        s = {"links": {}, "rates": {}, "services": {}}
+        for name, _ in INTERFACES:
+            s["links"][name] = link(name)
+            s["rates"][name] = self.rates(name)
+
+        found = mirrors()
+        ports = run("ovs-vsctl", "--timeout=5", "list-ports", BRIDGE)[1].split()
+        s["mirrors"] = found or {}
+
+        state, info = unit(CAPTURE_UNIT)
+        since = f"since {clock(info.get('ActiveEnterTimestamp', ''))}" if state == "on" else ""
+        s["services"]["record"] = (state, since)
+
+        for key, name, port in (("mon0", "mirror-local", MONITOR), ("port", "mirror-external", EXTERNAL)):
+            if found is None:
+                s["services"][key] = ("failed", "Open vSwitch is not responding")
+            elif name not in found:
+                s["services"][key] = ("off", "")
+            else:
+                status = s["links"][port][0]
+                note = "" if status == "UP" else f", {status.lower()}"
+                broken = status in ("DOWN", "MISSING")
+                s["services"][key] = ("failed" if broken else "on", f"{found[name]:,} packets copied{note}")
+
+        state, info = unit(PRUNE_TIMER)
+        detail = f"next run {clock(info.get('NextElapseUSecRealtime', ''))}" if state == "on" else ""
+        if state == "on" and unit(PRUNE_UNIT)[0] == "failed":
+            state, detail = "failed", f"see: journalctl -u {PRUNE_UNIT}"
+        s["services"]["clean"] = (state, detail)
+
+        cables = [p for p in (ENDPOINT, UPLINK) if s["links"][p][0] != "UP"]
+        if not {ENDPOINT, UPLINK} <= set(ports):
+            s["bridge"] = ("failed", f"{BRIDGE} is missing its ports")
+        elif cables:
+            s["bridge"] = ("failed", f"check {' and '.join(cables)}")
+        else:
+            s["bridge"] = ("on", "protected")
+
+        s["captures"] = captures()
+        try:
+            s["disk"] = shutil.disk_usage(CAPTURE_DIR if os.path.isdir(CAPTURE_DIR) else "/")
+        except OSError:
+            s["disk"] = None
+        s["uptime"] = float(read("/proc/uptime", "0").split()[0])
+        return s
+
+
+# ---------------------------------------------------------------- switches
+
+def mirror_on(name, port, *setup):
+    if name in current_mirrors():
+        return
+    must("ovs-vsctl", "--timeout=10",
+         "--", "--may-exist", "add-port", BRIDGE, port, *setup,
+         "--", "--id=@p2", "get", "Port", ENDPOINT,
+         "--", "--id=@p3", "get", "Port", UPLINK,
+         "--", "--id=@out", "get", "Port", port,
+         "--", "--id=@m", "create", "Mirror", f"name={name}",
+         "select-src-port=@p2,@p3", "output-port=@out",
+         "--", "add", "Bridge", BRIDGE, "mirrors", "@m")
+
+
+def set_record(on):
+    if on:
+        set_mon0(True)
+        must("systemctl", "enable", "--now", CAPTURE_UNIT)
+    else:
+        must("systemctl", "disable", "--now", CAPTURE_UNIT)
+        run("systemctl", "reset-failed", CAPTURE_UNIT)
+
+
+def set_mon0(on):
+    if on:
+        mirror_on("mirror-local", MONITOR, "--", "set", "Interface", MONITOR, "type=internal")
+        must("ip", "link", "set", MONITOR, "up")
+        return
+    found = current_mirrors()  # Checked first, so a failure does not stop the recording
+    if unit(CAPTURE_UNIT)[0] not in ("off", "missing"):
+        set_record(False)
+    if "mirror-local" in found:
+        must("ovs-vsctl", "--timeout=10", "--", "--id=@m", "get", "Mirror", "mirror-local",
+             "--", "remove", "Bridge", BRIDGE, "mirrors", "@m")
+
+
+def set_port(on):
+    if on:
+        if must("ip", "-4", "-o", "addr", "show", "dev", EXTERNAL, "scope", "global").strip():
+            raise ActionError(f"{EXTERNAL} has an IP address, so it is already in use")
+        line = f"net.ipv6.conf.{EXTERNAL}.disable_ipv6 = 1"
+        if line not in read(SYSCTL_FILE).splitlines():
+            with open(SYSCTL_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        must("sysctl", "-w", f"net.ipv6.conf.{EXTERNAL}.disable_ipv6=1")
+        mirror_on("mirror-external", EXTERNAL)
+        must("ip", "link", "set", EXTERNAL, "up")
+        os.makedirs(os.path.dirname(DROPIN), exist_ok=True)
+        with open(DROPIN, "w", encoding="utf-8") as f:
+            f.write(f"[Service]\nExecStart=-ip link set {EXTERNAL} up\n")
+    else:
+        # Mirror and port go in one transaction: enp4s0 must never become a normal bridge port.
+        remove = []
+        if "mirror-external" in current_mirrors():
+            remove = ["--", "--id=@m", "get", "Mirror", "mirror-external",
+                      "--", "remove", "Bridge", BRIDGE, "mirrors", "@m"]
+        must("ovs-vsctl", "--timeout=10", *remove, "--", "--if-exists", "del-port", BRIDGE, EXTERNAL)
+        must("ip", "link", "set", EXTERNAL, "down")
+        if os.path.exists(DROPIN):
+            os.remove(DROPIN)
+    must("systemctl", "daemon-reload")
+
+
+def set_clean(on):
+    must("systemctl", "enable" if on else "disable", "--now", PRUNE_TIMER)
+    if not on:
+        run("systemctl", "reset-failed", PRUNE_UNIT)
+
+
+SWITCHES = {"1": ("record", "Record to disk", set_record),
+            "2": ("mon0", "Local copy (mon0)", set_mon0),
+            "3": ("port", f"Physical port ({EXTERNAL})", set_port),
+            "4": ("clean", "Automatic cleanup", set_clean)}
+
+
+def question(key, on, services):
+    if key == "record":
+        if on and services["mon0"][0] == "off":
+            return "Start recording to disk? This also turns on the mon0 copy."
+        return "Start recording to disk?" if on else "Stop recording to disk?"
+    if key == "mon0":
+        recording = services["record"][0] not in ("off", "missing")
+        return "Turn on the mon0 copy?" if on else \
+            "Turn off the mon0 copy?" + (" Recording will stop too." if recording else "")
+    if key == "port":
+        return f"Turn on {EXTERNAL}? Connect only a computer, never a switch." if on else f"Turn off {EXTERNAL}?"
+    return "Turn on automatic cleanup?" if on else "Turn off cleanup? The disk can fill up."
+
+
+# ---------------------------------------------------------------- drawing
+# A line is a list of (text, style) pairs, shared by the dashboard and `status`.
+
+def box(title, rows):
+    lines = [[("┌─ ", None), (title, TITLE), (" " + "─" * (WIDTH - len(title) - 3) + "┐", None)]]
+    for row in rows:
+        room, cells = WIDTH, []
+        for text, style in row:
+            cells.append((text[:room], style))
+            room -= len(cells[-1][0])
+        lines.append([("│", None), *cells, (" " * room + "│", None)])
+    lines.append([("└" + "─" * WIDTH + "┘", None)])
+    return lines
+
+
+def bar(fraction, size):
+    filled = min(size, max(0, round(fraction * size)))
+    if fraction > 0 and not filled:
+        filled = 1
+    return "█" * filled + "░" * (size - filled)
+
+
+def traffic(mbps):
+    # Logarithmic, so light traffic is visible on a gigabit link.
+    level = math.log10(1 + mbps) / 3 if mbps >= 0.05 else 0
+    return bar(level, 8)
+
+
+def size(n):
+    for name in ("B", "KB", "MB", "GB"):
+        if n < 1000 or name == "GB":
+            return f"{n:.0f} {name}" if name in ("B", "KB") else f"{n:.1f} {name}"
+        n /= 1000
+
+
+def summary(s):
+    services = s["services"]
+    if s["bridge"][0] != "on":
+        return f"Bridge problem: {s['bridge'][1]}", RED
+    for key, label, _ in SWITCHES.values():
+        if services[key][0] in ("failed", "stopped"):
+            return f"Problem: {label}", RED
+    if s["disk"] and s["disk"].free < s["disk"].total * 0.05:
+        return "Disk almost full", RED
+    if services["record"][0] != "on":
+        return "Traffic flows, recording is off", YELLOW
+    if services["clean"][0] != "on":
+        return "Recording without cleanup", YELLOW
+    return "Everything is running", GREEN
+
+
+def dashboard(s):
+    text, color = summary(s)
+    minutes = int(s["uptime"] // 60)
+    up = f"up {minutes // 1440}d {minutes // 60 % 24}h {minutes % 60}m"
+    lines = box("WIRELENS", [[(" ● ", color), (f"{text:<44}", color), (f"{up:<16}", None),
+                              (time.strftime("%H:%M:%S"), None)]])
+    rows = []
+    for name, role in INTERFACES:
+        status, color = s["links"][name]
+        rx, tx = s["rates"][name]
+        rows.append([(f" {name:<7} {role:<9} ", None), (f"{'●' if status == 'UP' else '○'} {status:<9}", color),
+                     (f" RX {traffic(rx)} {rx:>6.1f}   TX {traffic(tx)} {tx:>6.1f}", None)])
+    lines += box("INTERFACES (Mbps)", rows)
+
+    rows = []
+    for number, (key, label, _) in SWITCHES.items():
+        state, detail = s["services"][key]
+        rows.append([(f" [{number}] {label:<24} ", None), (f"{STATES[state][0]:<16}", STATES[state][1]), (detail, None)])
+    state, detail = s["bridge"]
+    rows.append([(f"     {'Bridge':<24} ", None), (f"{STATES[state][0]:<16}", STATES[state][1]), (detail, None)])
+    lines += box("SERVICES", rows)
+
+    files = s["captures"]
+    recording = s["services"]["record"][0] == "on"
+    used = sum(f[1] for f in files)
+    latest = f"{files[0][0]}  {size(files[0][1])}" if files else "none yet"
+    rows = [[(f" Folder   {CAPTURE_DIR}", None)],
+            [(f" {'Current' if recording else 'Latest':<8} {latest}", None)],
+            [(f" Used     {bar(used / CAPTURE_LIMIT, 24)}  {size(used)} of {size(CAPTURE_LIMIT)}", None)]]
+    if s["disk"]:
+        disk = s["disk"]
+        rows.append([(f" Disk     {bar(1 - disk.free / disk.total, 24)}  {size(disk.free)} free", None)])
+    return lines + box("CAPTURES", rows)
+
+
+def help_lines(path=None):
+    rows = []
+
+    def section(title, *commands):
+        rows.extend([[(" " + title, TITLE)], *[[("  " + c, None)] for c in commands], []])
+
+    if not path:
+        section("LIVE TRAFFIC",
+                "sudo tcpdump -nn -i mon0",
+                "sudo tcpdump -nn -i mon0 host 192.168.1.50",
+                "sudo tcpdump -nn -i mon0 'udp port 53'",
+                "sudo tshark -i mon0 -Y dns",
+                "sudo termshark -i mon0")
+    section("CHOOSE A FILE", f"f={shlex.quote(path or CAPTURE_DIR + '/FILE.pcapng')}")
+    section("READ IT",
+            "sudo tcpdump -nn -tttt -r \"$f\" | less",
+            "sudo tcpdump -nn -tttt -r \"$f\" 'udp port 1194'",
+            "sudo tcpdump -nn -tttt -r \"$f\" 'tcp port 443 and host 192.168.1.50'",
+            "sudo tshark -r \"$f\" -Y 'ip.addr == 192.168.1.50'",
+            "sudo termshark -r \"$f\"")
+    section("STATISTICS",
+            "sudo tshark -r \"$f\" -q -z conv,ip      # who talked to whom",
+            "sudo tshark -r \"$f\" -q -z io,phs       # protocols",
+            "sudo tshark -r \"$f\" -Y dns.qry.name -T fields -e dns.qry.name \\",
+            "    | sort | uniq -c | sort -rn | head   # top domains")
+    section("COPY IT FOR WIRESHARK", "sudo install -o \"$USER\" -m 600 \"$f\" ~/capture.pcapng")
+    section("CAPTURE FILTERS (tcpdump)",
+            "host IP    net 192.168.1.0/24    port 53    udp port 1194",
+            "arp        icmp                  not port 22",
+            "'tcp[tcpflags] & tcp-syn != 0'   # new TCP connections")
+    section("DISPLAY FILTERS (tshark, termshark, Wireshark)",
+            "ip.addr == IP    tcp.port == 443    udp.port == 1194    dns    tls")
+    rows.append([(" termshark is optional: sudo apt install termshark", GRAY)])
+    return box("TRAFFIC COMMANDS", rows)
+
+
+def print_lines(lines):
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    for line in lines:
+        print("".join(f"{ANSI[style]}{text}\033[0m" if color and style else text for text, style in line))
+
+
+# ---------------------------------------------------------------- interactive
+
+class App:
+    def __init__(self, screen, interval):
+        self.screen, self.interval = screen, interval
+        self.collector = Collector()
+        self.styles = {TITLE: curses.A_BOLD, SELECTED: curses.A_REVERSE}
+        if curses.has_colors():
+            curses.use_default_colors()
+            for i, (style, color) in enumerate(((GREEN, curses.COLOR_GREEN), (RED, curses.COLOR_RED),
+                                                (YELLOW, curses.COLOR_YELLOW), (TITLE, curses.COLOR_CYAN)), 1):
+                curses.init_pair(i, color, -1)
+                self.styles[style] = curses.color_pair(i) | curses.A_BOLD
+        self.styles[GRAY] = curses.A_DIM
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+
+    def draw(self, lines, footer, style=None):
+        self.screen.erase()
+        height, width = self.screen.getmaxyx()
+        for y, line in enumerate(lines[:height - 1]):
+            x = 0
+            for text, name in line:
+                self.put(y, x, text[:max(0, width - x)], name)
+                x += len(text)
+        self.put(height - 1, 0, (" " + footer)[:width - 1], style)
+        self.screen.refresh()
+
+    def put(self, y, x, text, style):
+        try:
+            self.screen.addstr(y, x, text, self.styles.get(style, 0))
+        except curses.error:  # Terminal too small
+            pass
+
+    def key(self, wait=-1):
+        self.screen.timeout(wait)
+        code = self.screen.getch()
+        return chr(code) if 0 <= code < 256 else code
+
+    def main(self):
+        state = self.collector.collect()
+        due = time.monotonic() + 1  # Second sample soon, to show real rates
+        message, style = "", None
+        while True:
+            keys = "1-4 on/off   c captures   h help   r refresh   q quit"
+            self.draw(dashboard(state), message or keys, style)
+            key = self.key(max(0, int((due - time.monotonic()) * 1000)))
+            if key == "q":
+                return
+            if key in SWITCHES:
+                message, style = self.switch(key, state)
+            elif key == "h":
+                self.scroll(help_lines())
+            elif key == "c":
+                self.browse()
+            elif key == curses.KEY_RESIZE:
+                continue
+            elif key != -1:
+                message, style = "", None
+            if key in SWITCHES or key == "r" or time.monotonic() >= due:
+                state = self.collector.collect()
+                due = time.monotonic() + self.interval
+
+    def switch(self, number, state):
+        key, label, action = SWITCHES[number]
+        current = state["services"][key][0]
+        if current == "missing":
+            return f"{label} is not installed. Run scripts/05-install-capture.sh first.", YELLOW
+        on = current not in ("on", "failed")
+        self.draw(dashboard(state), question(key, on, state["services"]) + " [y/n]", YELLOW)
+        if self.key() not in ("y", "Y"):
+            return "Cancelled", None
+        self.draw(dashboard(state), "Working...", YELLOW)
+        try:
+            action(on)
+        except (ActionError, OSError) as error:
+            return f"Error: {error}", RED
+        return f"{label}: {'on' if on else 'off'}", GREEN
+
+    def scroll(self, lines):
+        top = 0
+        while True:
+            page = self.screen.getmaxyx()[0] - 1
+            top = max(0, min(top, len(lines) - page))
+            self.draw(lines[top:], "up/down scroll   q back")
+            key = self.key()
+            if key in ("q", "h", "\x1b"):
+                return
+            top += {curses.KEY_DOWN: 1, "j": 1, curses.KEY_UP: -1, "k": -1,
+                    curses.KEY_NPAGE: page, " ": page, curses.KEY_PPAGE: -page}.get(key, 0)
+
+    def browse(self):
+        files, index = captures(), 0
+        while True:
+            page = max(1, self.screen.getmaxyx()[0] - 3)
+            first = index // page * page
+            rows = [[(f" {name[:42]:<42} {size(n):>9}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(when))} ",
+                      SELECTED if i == index else None)]
+                    for i, (name, n, when) in enumerate(files[first:first + page], first)]
+            self.draw(box(f"CAPTURES ({len(files)})", rows or [[(" No captures yet", GRAY)]]),
+                      "up/down select   enter show commands   q back")
+            key = self.key()
+            if key in ("q", "c", "\x1b"):
+                return
+            if key in ("\n", "\r", curses.KEY_ENTER) and files:
+                self.scroll(help_lines(f"{CAPTURE_DIR}/{files[index][0]}"))
+            index += {curses.KEY_DOWN: 1, "j": 1, curses.KEY_UP: -1, "k": -1,
+                      curses.KEY_NPAGE: page, curses.KEY_PPAGE: -page}.get(key, 0)
+            index = max(0, min(index, len(files) - 1))
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="wirelens", description="WireLens dashboard")
+    parser.add_argument("command", nargs="?", choices=("status", "help"),
+                        help="status: print once and exit; help: traffic commands; default: dashboard")
+    parser.add_argument("-i", "--interval", type=int, default=5, help="seconds between updates (default: 5)")
+    args = parser.parse_args()
+    if args.interval < 1:
+        parser.error("the interval must be at least 1 second")
+
+    sys.stdout.reconfigure(encoding="utf-8")
+    if args.command == "help":
+        print_lines(help_lines())
+        return
+    if os.geteuid() != 0:  # Captures and Open vSwitch are only readable by root
+        if not shutil.which("sudo"):
+            sys.exit("wirelens: run it as root")
+        os.execvp("sudo", ["sudo", sys.executable, "-I", os.path.realpath(__file__), *sys.argv[1:]])
+    if args.command == "status":
+        collector = Collector()
+        collector.collect()
+        time.sleep(1)
+        print_lines(dashboard(collector.collect()))
+        return
+
+    locale.setlocale(locale.LC_ALL, "")
+    if locale.nl_langinfo(locale.CODESET).upper() != "UTF-8":
+        locale.setlocale(locale.LC_ALL, "C.UTF-8")
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(lambda screen: App(screen, args.interval).main())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
