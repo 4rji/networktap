@@ -477,7 +477,7 @@ sudo dumpcap -i mon0 -a duration:30 -w /var/lib/wirelens/captures/test.pcapng
 
 ### 2. Create the Capture Service
 
-A new file starts every hour, or earlier if the current one reaches 500 MB.
+A new file starts every hour, or earlier if the current one reaches 500 MB. `-B 128` sets a 128 MiB capture buffer; the 2 MiB default lost packets at 900 Mbps (see [Phase 5](#phase-5--packet-loss-validation)).
 
 ```bash
 sudo tee /etc/systemd/system/wirelens-capture.service >/dev/null <<'EOF'
@@ -487,7 +487,7 @@ After=wirelens-net.service
 Requires=wirelens-net.service
 
 [Service]
-ExecStart=/usr/bin/dumpcap -q -i mon0 -b filesize:500000 -b interval:3600 -w /var/lib/wirelens/captures/wirelens.pcapng
+ExecStart=/usr/bin/dumpcap -q -B 128 -i mon0 -b filesize:500000 -b interval:3600 -w /var/lib/wirelens/captures/wirelens.pcapng
 UMask=0077
 Restart=always
 RestartSec=5
@@ -599,13 +599,71 @@ sudo tshark -r "$f" -Y "ip.addr == ENDPOINT_IP" | tail -20
 
 A warning about a truncated file is normal if it is still being written.
 
+## Phase 5 — Packet Loss Validation
+
+The test sends a known number of UDP packets across the bridge and compares three counts: sent, received and recorded. It needs `iperf3` on the monitored device and on a wired computer on the router side (`SERVER_IP`).
+
+### 1. Prepare WireLens
+
+Pause the normal recording. Keep the `mon0` copy on (key `2` in `wirelens`).
+
+```bash
+sudo systemctl stop wirelens-capture
+sudo dumpcap -q -B 128 -i mon0 -f "udp dst port 5201" -w /var/lib/wirelens/captures/loss.pcapng
+```
+
+### 2. Send the Traffic
+
+On the computer on the router side:
+
+```bash
+iperf3 -s
+```
+
+On the monitored device:
+
+```bash
+iperf3 -c SERVER_IP -u -b 900M -l 1400 -t 30
+```
+
+### 3. Compare the Counts
+
+Stop `dumpcap` with `Ctrl+C`, then count the recorded packets:
+
+```bash
+sudo capinfos -Mc /var/lib/wirelens/captures/loss.pcapng
+```
+
+Compare the result with the total on the `sender` line. One extra packet is expected, because `iperf3` sends one to start the test.
+
+### 4. Resume Recording
+
+```bash
+sudo rm /var/lib/wirelens/captures/loss.pcapng
+sudo systemctl start wirelens-capture
+```
+
+### Results
+
+30-second tests, one direction, 1400-byte UDP datagrams:
+
+| Rate | Capture buffer | Sent | Recorded | Missing from the recording |
+|---|---|---|---|---|
+| 500 Mbps | 2 MiB (default) | 1,339,330 | 1,339,331 | 0 |
+| 900 Mbps | 2 MiB (default) | 2,410,798 | 2,408,124 | 2,675 (0.11%) |
+| 900 Mbps | 128 MiB | 2,410,800 | 2,410,801 | 0 |
+
+`iperf3` reported 0 lost datagrams at the receiver in all three tests. In the 900 Mbps tests, the receiver's total was 10 and 80 packets below the sender's, without counting them as lost.
+
+Two-way traffic at full speed and latency under load have not been measured.
+
 ## Dashboard
 
 `wirelens` shows the interfaces, live traffic, services, capture files and disk usage. It asks for `sudo` when needed.
 
 ```bash
-wirelens              # dashboard, updated every 5 seconds
-wirelens -i 10        # update every 10 seconds
+wirelens              # dashboard, updated every 5 seconds by default
+wirelens -i 10        # update every 10 seconds this time
 wirelens status       # print the status once
 wirelens help         # tcpdump, tshark and termshark examples
 ```
@@ -618,6 +676,7 @@ wirelens help         # tcpdump, tshark and termshark examples
 | `4` | Turn automatic cleanup on or off |
 | `c` | List captures and show commands for the selected file |
 | `h` | Show traffic commands |
+| `t` | Choose the refresh time, from 1 to 60 seconds. It is remembered |
 | `r` | Refresh now |
 | `q` | Back or quit |
 
@@ -639,6 +698,7 @@ Changes ask for confirmation and remain after a reboot. The bridge cannot be tur
 | Automated PCAP Recording | ✅ Completed |
 | Storage Rotation | ✅ Completed |
 | Terminal Dashboard | ✅ Completed |
-| Performance Benchmarking | ⏳ Planned |
+| Packet Loss Validation | ✅ Completed at 900 Mbps, one direction |
+| Two-Way and Latency Benchmarking | ⏳ Planned |
 
 > Open vSwitch stores bridge configuration persistently in its database. Interface activation is handled by `wirelens-net.service`.

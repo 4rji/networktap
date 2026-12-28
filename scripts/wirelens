@@ -25,10 +25,14 @@ SYS_NET = "/sys/class/net"
 SYSCTL_FILE = "/etc/sysctl.d/99-wirelens.conf"
 DROPIN = "/etc/systemd/system/wirelens-net.service.d/external-mirror.conf"
 WIDTH = 76  # Fits an 80x24 terminal
+REFRESH_FILE = "/var/lib/wirelens/dashboard-refresh"
+REFRESH_CHOICES = {"1": 1, "2": 2, "3": 5, "4": 10, "5": 30, "6": 60}
 
 GREEN, RED, YELLOW, GRAY, TITLE, SELECTED = "green", "red", "yellow", "gray", "title", "selected"
+RX, TX, BORDER, KEY, BOLD = "rx", "tx", "border", "key", "bold"
 ANSI = {GREEN: "\033[32m", RED: "\033[31m", YELLOW: "\033[33m", GRAY: "\033[90m",
-        TITLE: "\033[1;36m", SELECTED: "\033[7m"}
+        TITLE: "\033[1;37m", SELECTED: "\033[7m", RX: "\033[96m", TX: "\033[95m",
+        BORDER: "\033[34m", KEY: "\033[1;33m", BOLD: "\033[1m"}
 STATES = {"on": ("● ACTIVE", GREEN), "off": ("○ OFF", GRAY), "failed": ("● FAILED", RED),
           "stopped": ("● STOPPED", RED), "missing": ("○ NOT INSTALLED", GRAY)}
 
@@ -294,28 +298,33 @@ def question(key, on, services):
 # A line is a list of (text, style) pairs, shared by the dashboard and `status`.
 
 def box(title, rows):
-    lines = [[("┌─ ", None), (title, TITLE), (" " + "─" * (WIDTH - len(title) - 3) + "┐", None)]]
+    lines = [[("┌─ ", BORDER), (title, TITLE), (" " + "─" * (WIDTH - len(title) - 3) + "┐", BORDER)]]
     for row in rows:
         room, cells = WIDTH, []
         for text, style in row:
             cells.append((text[:room], style))
             room -= len(cells[-1][0])
-        lines.append([("│", None), *cells, (" " * room + "│", None)])
-    lines.append([("└" + "─" * WIDTH + "┘", None)])
+        lines.append([("│", BORDER), *cells, (" " * room, None), ("│", BORDER)])
+    lines.append([("└" + "─" * WIDTH + "┘", BORDER)])
     return lines
 
 
-def bar(fraction, size):
+def bar(fraction, size, style):
     filled = min(size, max(0, round(fraction * size)))
     if fraction > 0 and not filled:
         filled = 1
-    return "█" * filled + "░" * (size - filled)
+    return [("█" * filled, style), ("░" * (size - filled), GRAY)]
 
 
-def traffic(mbps):
+def level(fraction):
+    return RED if fraction >= 0.9 else YELLOW if fraction >= 0.7 else GREEN
+
+
+def traffic(label, mbps, style):
     # Logarithmic, so light traffic is visible on a gigabit link.
-    level = math.log10(1 + mbps) / 3 if mbps >= 0.05 else 0
-    return bar(level, 8)
+    active = mbps >= 0.05
+    fraction = math.log10(1 + mbps) / 3 if active else 0
+    return [(f" {label} ", style), *bar(fraction, 8, style), (f" {mbps:>6.1f}  ", style if active else GRAY)]
 
 
 def size(n):
@@ -341,38 +350,45 @@ def summary(s):
     return "Everything is running", GREEN
 
 
-def dashboard(s):
+def dashboard(s, interval=None):
     text, color = summary(s)
     minutes = int(s["uptime"] // 60)
     up = f"up {minutes // 1440}d {minutes // 60 % 24}h {minutes % 60}m"
-    lines = box("WIRELENS", [[(" ● ", color), (f"{text:<44}", color), (f"{up:<16}", None),
-                              (time.strftime("%H:%M:%S"), None)]])
+    title = f"WIRELENS · every {interval}s" if interval else "WIRELENS"
+    lines = box(title, [[(" ● ", color), (f"{text:<44}", color), (f"{up:<16}", GRAY),
+                         (time.strftime("%H:%M:%S"), BOLD)]])
     rows = []
     for name, role in INTERFACES:
         status, color = s["links"][name]
         rx, tx = s["rates"][name]
-        rows.append([(f" {name:<7} {role:<9} ", None), (f"{'●' if status == 'UP' else '○'} {status:<9}", color),
-                     (f" RX {traffic(rx)} {rx:>6.1f}   TX {traffic(tx)} {tx:>6.1f}", None)])
+        rows.append([(f" {name:<7} ", BOLD), (f"{role:<9} ", None),
+                     (f"{'●' if status == 'UP' else '○'} {status:<9}", color),
+                     *traffic("RX", rx, RX), *traffic("TX", tx, TX)])
     lines += box("INTERFACES (Mbps)", rows)
 
     rows = []
     for number, (key, label, _) in SWITCHES.items():
         state, detail = s["services"][key]
-        rows.append([(f" [{number}] {label:<24} ", None), (f"{STATES[state][0]:<16}", STATES[state][1]), (detail, None)])
+        rows.append([(f" [{number}] ", KEY), (f"{label:<24} ", BOLD if state == "on" else None),
+                     (f"{STATES[state][0]:<16}", STATES[state][1]), (detail, None)])
     state, detail = s["bridge"]
-    rows.append([(f"     {'Bridge':<24} ", None), (f"{STATES[state][0]:<16}", STATES[state][1]), (detail, None)])
+    rows.append([(f"     {'Bridge':<24} ", BOLD if state == "on" else None), (f"{STATES[state][0]:<16}", STATES[state][1]), (detail, None)])
     lines += box("SERVICES", rows)
 
     files = s["captures"]
     recording = s["services"]["record"][0] == "on"
     used = sum(f[1] for f in files)
     latest = f"{files[0][0]}  {size(files[0][1])}" if files else "none yet"
-    rows = [[(f" Folder   {CAPTURE_DIR}", None)],
-            [(f" {'Current' if recording else 'Latest':<8} {latest}", None)],
-            [(f" Used     {bar(used / CAPTURE_LIMIT, 24)}  {size(used)} of {size(CAPTURE_LIMIT)}", None)]]
+    # Staying near the limit is normal: the cleanup only removes what exceeds it.
+    over = RED if used > CAPTURE_LIMIT * 1.05 else GREEN
+    rows = [[(" Folder   ", GRAY), (CAPTURE_DIR, None)],
+            [(f" {'Current' if recording else 'Latest':<8} ", GRAY), (latest, GREEN if recording and files else None)],
+            [(" Used     ", GRAY), *bar(used / CAPTURE_LIMIT, 24, over),
+             (f"  {size(used)}", BOLD), (f" of {size(CAPTURE_LIMIT)}", None)]]
     if s["disk"]:
         disk = s["disk"]
-        rows.append([(f" Disk     {bar(1 - disk.free / disk.total, 24)}  {size(disk.free)} free", None)])
+        full = 1 - disk.free / disk.total
+        rows.append([(" Disk     ", GRAY), *bar(full, 24, level(full)), (f"  {size(disk.free)}", BOLD), (" free", None)])
     return lines + box("CAPTURES", rows)
 
 
@@ -424,13 +440,15 @@ class App:
     def __init__(self, screen, interval):
         self.screen, self.interval = screen, interval
         self.collector = Collector()
-        self.styles = {TITLE: curses.A_BOLD, SELECTED: curses.A_REVERSE}
+        self.styles = {TITLE: curses.A_BOLD, BOLD: curses.A_BOLD, SELECTED: curses.A_REVERSE}
         if curses.has_colors():
             curses.use_default_colors()
             for i, (style, color) in enumerate(((GREEN, curses.COLOR_GREEN), (RED, curses.COLOR_RED),
-                                                (YELLOW, curses.COLOR_YELLOW), (TITLE, curses.COLOR_CYAN)), 1):
+                                                (YELLOW, curses.COLOR_YELLOW), (KEY, curses.COLOR_YELLOW),
+                                                (RX, curses.COLOR_CYAN), (TX, curses.COLOR_MAGENTA),
+                                                (BORDER, curses.COLOR_BLUE)), 1):
                 curses.init_pair(i, color, -1)
-                self.styles[style] = curses.color_pair(i) | curses.A_BOLD
+                self.styles[style] = curses.color_pair(i) | (0 if style == BORDER else curses.A_BOLD)
         self.styles[GRAY] = curses.A_DIM
         try:
             curses.curs_set(0)
@@ -464,8 +482,8 @@ class App:
         due = time.monotonic() + 1  # Second sample soon, to show real rates
         message, style = "", None
         while True:
-            keys = "1-4 on/off   c captures   h help   r refresh   q quit"
-            self.draw(dashboard(state), message or keys, style)
+            keys = "1-4 on/off   c captures   h help   t refresh time   r refresh now   q quit"
+            self.draw(dashboard(state, self.interval), message or keys, style or (None if message else KEY))
             key = self.key(max(0, int((due - time.monotonic()) * 1000)))
             if key == "q":
                 return
@@ -475,6 +493,9 @@ class App:
                 self.scroll(help_lines())
             elif key == "c":
                 self.browse()
+            elif key == "t":
+                message, style = self.choose_refresh(state)
+                due = time.monotonic() + self.interval
             elif key == curses.KEY_RESIZE:
                 continue
             elif key != -1:
@@ -483,16 +504,30 @@ class App:
                 state = self.collector.collect()
                 due = time.monotonic() + self.interval
 
+    def choose_refresh(self, state):
+        options = "  ".join(f"[{key}] {seconds}s" for key, seconds in REFRESH_CHOICES.items())
+        self.draw(dashboard(state, self.interval), f"Refresh every:  {options}", YELLOW)
+        seconds = REFRESH_CHOICES.get(self.key())
+        if not seconds:
+            return "Cancelled", None
+        self.interval = seconds
+        try:
+            with open(REFRESH_FILE, "w", encoding="utf-8") as f:
+                f.write(f"{seconds}\n")
+        except OSError as error:
+            return f"Refresh every {seconds}s, but it could not be saved: {error.strerror}", YELLOW
+        return f"Refresh every {seconds}s", GREEN
+
     def switch(self, number, state):
         key, label, action = SWITCHES[number]
         current = state["services"][key][0]
         if current == "missing":
             return f"{label} is not installed. Run scripts/05-install-capture.sh first.", YELLOW
         on = current not in ("on", "failed")
-        self.draw(dashboard(state), question(key, on, state["services"]) + " [y/n]", YELLOW)
+        self.draw(dashboard(state, self.interval), question(key, on, state["services"]) + " [y/n]", YELLOW)
         if self.key() not in ("y", "Y"):
             return "Cancelled", None
-        self.draw(dashboard(state), "Working...", YELLOW)
+        self.draw(dashboard(state, self.interval), "Working...", YELLOW)
         try:
             action(on)
         except (ActionError, OSError) as error:
@@ -535,9 +570,9 @@ def main():
     parser = argparse.ArgumentParser(prog="wirelens", description="WireLens dashboard")
     parser.add_argument("command", nargs="?", choices=("status", "help"),
                         help="status: print once and exit; help: traffic commands; default: dashboard")
-    parser.add_argument("-i", "--interval", type=int, default=5, help="seconds between updates (default: 5)")
+    parser.add_argument("-i", "--interval", type=int, help="seconds between updates (default: the last one chosen with t, or 5)")
     args = parser.parse_args()
-    if args.interval < 1:
+    if args.interval is not None and args.interval < 1:
         parser.error("the interval must be at least 1 second")
 
     sys.stdout.reconfigure(encoding="utf-8")
@@ -555,11 +590,13 @@ def main():
         print_lines(dashboard(collector.collect()))
         return
 
+    saved = read(REFRESH_FILE)
+    interval = args.interval or (int(saved) if saved.isdecimal() and int(saved) else 5)
     locale.setlocale(locale.LC_ALL, "")
     if locale.nl_langinfo(locale.CODESET).upper() != "UTF-8":
         locale.setlocale(locale.LC_ALL, "C.UTF-8")
     os.environ.setdefault("ESCDELAY", "25")
-    curses.wrapper(lambda screen: App(screen, args.interval).main())
+    curses.wrapper(lambda screen: App(screen, interval).main())
 
 
 if __name__ == "__main__":
