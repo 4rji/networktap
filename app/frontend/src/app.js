@@ -12,6 +12,7 @@ const history = new History($('#tooltip'));
 let state = null;   // Last reading
 let session = 0;    // Changes on every connection, to ignore late answers
 let interval = 5;
+let language = 'en'; // Of the instructions
 let timer, pending, busy = false;
 
 // ---------------------------------------------------------------- messages
@@ -202,6 +203,7 @@ function renderServices() {
     return h('div', { class: 'service' }, h('div', {}, h('b', {}, service.label), h('span', { class: 'detail' }, service.detail)),
       badge(text, level), control);
   };
+  $('#start').disabled = busy || state.services.every((service) => service.state === 'on');
   const focused = document.activeElement?.dataset?.key;
   $('#services').replaceChildren(
     ...state.services.map((service, i) => line(service, h('button', {
@@ -253,15 +255,32 @@ async function act(question, action, work) {
   refresh();
 }
 
+function installed(service) {
+  if (service.state !== 'missing') return true;
+  say(`${service.label} is not installed. Run scripts/05-install-capture.sh on the server first.`);
+  return false;
+}
+
 function toggle(service) {
-  if (service.state === 'missing') {
-    say(`${service.label} is not installed. Run scripts/05-install-capture.sh on the server first.`);
-    return;
-  }
+  if (!installed(service)) return;
   const on = service.turnOn;
   act(service.question, on ? 'Turn on' : 'Turn off', async () => {
     await api.Switch(service.key, on);
     return `${service.label}: ${on ? 'on' : 'off'}`;
+  });
+}
+
+function startAll() {
+  const off = state.services.filter((service) => service.state !== 'on');
+  if (!off.length) {
+    say('Everything is already on');
+    return;
+  }
+  if (!off.every(installed)) return;
+  const line = ({ key, label }) => `• ${label}${key === 'port' ? ': connect only a computer, never a switch' : ''}`;
+  act(`Start the capture and turn on everything?\n\n${off.map(line).join('\n')}`, 'Start all', async () => {
+    await api.StartAll();
+    return 'Everything is on';
   });
 }
 
@@ -277,14 +296,38 @@ function archive() {
 
 // ---------------------------------------------------------------- sheets
 
-const commandList = (sections) => sections.map(({ title, note, commands }) => h('section', { class: 'commands' },
-  h('h3', {}, title), note && h('small', {}, note),
-  ...commands.map((command) => h('div', { class: 'command' }, h('code', {}, command),
-    h('button', { onclick: async () => { await window.runtime.ClipboardSetText(command); say('Copied', 1500); } }, 'Copy')))));
+const LANGUAGES = {
+  en: { name: 'English', copy: 'Copy', copied: 'Copied', back: '‹ Captures' },
+  es: { name: 'Español', copy: 'Copiar', copied: 'Copiado', back: '‹ Capturas' },
+};
 
-const showCommands = async () => sheet('Traffic commands, to run on the server', ...commandList(await api.Commands('')));
-const showAnalyzer = async () => sheet('Guardar en el equipo físico',
-  h('p', {}, 'Ejecuta esto en la computadora conectada al puerto 4. El puerto físico debe estar activo.'), ...commandList(await api.Analyzer()));
+// load returns the instructions in a language. back is where they were opened from.
+async function guide(load, back) {
+  const { title, intro, sections } = await load(language);
+  const words = LANGUAGES[language];
+  const choose = async (code) => {
+    language = code;
+    await guide(load, back);
+    $('#sheet [aria-pressed=true]').focus();
+    try {
+      await api.SetLanguage(code);
+    } catch (error) {
+      say(`The language could not be saved: ${error}`);
+    }
+  };
+  sheet(title, h('div', { lang: language },
+    h('div', { class: 'title' },
+      h('p', {}, back && h('button', { onclick: back }, words.back), back && ' ', intro),
+      h('div', { class: 'languages', role: 'group', 'aria-label': 'Language' }, ...Object.entries(LANGUAGES).map(([code, { name }]) =>
+        h('button', { lang: code, 'aria-pressed': String(code === language), onclick: () => choose(code) }, name)))),
+    ...sections.map((section) => h('section', { class: 'commands' },
+      h('h3', {}, section.title), section.note && h('small', {}, section.note),
+      ...section.commands.map((command) => h('div', { class: 'command' }, h('code', {}, command),
+        h('button', { onclick: async () => { await window.runtime.ClipboardSetText(command); say(words.copied, 1500); } }, words.copy)))))));
+}
+
+const showCommands = () => guide((code) => api.Commands('', code));
+const showAnalyzer = () => guide((code) => api.Analyzer(code));
 
 async function browse() {
   let list;
@@ -303,7 +346,7 @@ async function browse() {
       h('td', {}, file.name), h('td', {}, file.archived ? 'Archived' : ''), h('td', { class: 'number' }, size(file.size)),
       h('td', { class: 'number' }, file.modified),
       h('td', {}, h('button', { class: 'download', disabled: downloading, onclick: () => download(file, progress) }, 'Download'), ' ',
-        h('button', { onclick: async () => sheet(file.name, h('p', {}, h('button', { onclick: browse }, '‹ Captures')), ...commandList(await api.Commands(file.path))) }, 'Commands')))));
+        h('button', { onclick: () => guide((code) => api.Commands(file.path, code), browse) }, 'Commands')))));
     more.hidden = shown >= list.length;
   };
   add();
@@ -338,7 +381,7 @@ async function download(file, box) {
 
 // The same keys as the terminal dashboard
 const KEYS = {
-  a: archive, c: browse, h: showCommands, f: showAnalyzer, r: refresh,
+  a: startAll, x: archive, c: browse, h: showCommands, f: showAnalyzer, r: refresh,
   t: () => $('#refresh').focus(),
   ...Object.fromEntries([1, 2, 3, 4].map((n) => [n, () => toggle(state.services[n - 1])])),
 };
@@ -378,6 +421,7 @@ $('#refresh').addEventListener('change', async (event) => {
 const [settings, choices, environment] = await Promise.all([api.Settings(), api.RefreshChoices(), window.runtime.Environment()]);
 document.documentElement.dataset.platform = environment.platform;
 interval = settings.refresh;
+language = settings.language;
 history.setInterval(interval);
 $('#refresh').append(...choices.map((seconds) => h('option', { value: seconds, selected: seconds === interval }, `${seconds} s`)));
 for (const name of ['host', 'user', 'keyFile', 'auth']) form[name].value = settings.login[name] || (name === 'auth' ? 'auto' : '');

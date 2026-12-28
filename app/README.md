@@ -43,15 +43,18 @@ The keys are the same as in the terminal:
 | `2` | Turn the local copy (`mon0`) on or off. Turning it off also stops recording |
 | `3` | Turn the physical port (`enp4s0`) on or off |
 | `4` | Turn automatic cleanup on or off |
-| `a` | Archive: stop recording, turn off `mon0` and move all captures to a dated folder |
+| `a` | Start all: start recording and turn on `mon0`, the physical port and automatic cleanup |
+| `x` | Archive: stop recording, turn off `mon0` and move all captures to a dated folder |
 | `c` | List captures, download one to the Mac, or show commands for it |
-| `f` | Instructions, in Spanish, for recording on the computer connected to port 4 |
+| `f` | Instructions for recording on the computer connected to port 4 |
 | `h` | Show traffic commands |
 | `t` | Choose the refresh time |
 | `r` | Refresh now |
 | `q` | Close a dialog |
 
 ![List of captures with download buttons](screenshots/captures.png)
+
+**Commands** and **Record on PC** open in English. The **English / Español** buttons change the language, and the app remembers it.
 
 The scale of the charts follows the traffic: its top adapts to the highest rate on screen (1, 2, 5, 10, 20, 50… Mbps) and is the same for all the interfaces, so you can compare them. Move the pointer over them to read a value. If the connection drops, the app connects again by itself.
 

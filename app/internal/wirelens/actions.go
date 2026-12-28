@@ -151,6 +151,17 @@ func (s *Server) Set(ctx context.Context, key string, on bool) error {
 	return fmt.Errorf("unknown service %q", key)
 }
 
+// StartAll turns on the recording, both copies and the cleanup.
+func (s *Server) StartAll(ctx context.Context) error {
+	if err := s.SetRecord(ctx, true); err != nil { // Also turns on mon0
+		return err
+	}
+	if err := s.SetClean(ctx, true); err != nil {
+		return err
+	}
+	return s.SetPort(ctx, true) // Last, because it is refused if the port is in use
+}
+
 // The files are renamed one by one, because the cleanup can delete one
 // meanwhile. mv would copy 150 GB between file systems, so that is refused.
 const archiveScript = `

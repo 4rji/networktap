@@ -139,6 +139,7 @@ func TestSameAsPython(t *testing.T) {
 	_, c := connect(t)
 	s := wirelens.New(c)
 	python := func(code string) { t.Helper(); run(t, c, "python3", "-c", load+code) }
+	allOff := "w.set_mon0(False); w.set_clean(False); w.set_port(False)"
 	const allOn = "w.set_record(True); w.set_clean(True); w.set_port(False)"
 	tests := []struct {
 		name, start, python string
@@ -156,6 +157,8 @@ func TestSameAsPython(t *testing.T) {
 		{"port off twice", allOn, "w.set_port(False)", func() error { return s.SetPort(t.Context(), false) }},
 		{"clean off", allOn, "w.set_clean(False)", func() error { return s.SetClean(t.Context(), false) }},
 		{"clean on", allOn + "; w.set_clean(False)", "w.set_clean(True)", func() error { return s.SetClean(t.Context(), true) }},
+		{"start all", allOff, "w.start_all()", func() error { return s.StartAll(t.Context()) }},
+		{"start all twice", allOff + "; w.start_all()", "w.start_all()", func() error { return s.StartAll(t.Context()) }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

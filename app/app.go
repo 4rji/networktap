@@ -37,8 +37,9 @@ type Login struct {
 }
 
 type Settings struct {
-	Login   Login `json:"login"`
-	Refresh int   `json:"refresh"`
+	Login    Login  `json:"login"`
+	Refresh  int    `json:"refresh"`
+	Language string `json:"language"` // Of the instructions
 }
 
 // Attempt is the result of Connect. HostKey is set when the user has to
@@ -118,6 +119,9 @@ func (a *App) Settings() Settings {
 	if !slices.Contains(refreshChoices, s.Refresh) {
 		s.Refresh = 5
 	}
+	if s.Language != wirelens.Spanish {
+		s.Language = wirelens.English
+	}
 	return s
 }
 
@@ -148,6 +152,10 @@ func (a *App) SetRefresh(seconds int) error {
 		return errors.New("unknown refresh time")
 	}
 	return a.save(func(s *Settings) { s.Refresh = seconds })
+}
+
+func (a *App) SetLanguage(language string) error {
+	return a.save(func(s *Settings) { s.Language = language })
 }
 
 // ChooseKey asks for a private key file.
@@ -254,6 +262,11 @@ func (a *App) Switch(key string, on bool) error {
 	return a.use(actionTimeout, func(ctx context.Context, s *wirelens.Server) error { return s.Set(ctx, key, on) })
 }
 
+// StartAll turns on every service.
+func (a *App) StartAll() error {
+	return a.use(actionTimeout, func(ctx context.Context, s *wirelens.Server) error { return s.StartAll(ctx) })
+}
+
 // Archive returns the name of the new folder.
 func (a *App) Archive() (folder string, err error) {
 	err = a.use(actionTimeout, func(ctx context.Context, s *wirelens.Server) (err error) {
@@ -271,9 +284,11 @@ func (a *App) Captures() (files []wirelens.Capture, err error) {
 	return files, err
 }
 
-func (a *App) Commands(file string) []wirelens.Section { return wirelens.Commands(file) }
+func (a *App) Commands(file, language string) wirelens.Guide {
+	return wirelens.Commands(file, language)
+}
 
-func (a *App) Analyzer() []wirelens.Section { return wirelens.Analyzer() }
+func (a *App) Analyzer(language string) wirelens.Guide { return wirelens.Analyzer(language) }
 
 // ---------------------------------------------------------------- downloads
 
