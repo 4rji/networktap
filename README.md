@@ -43,6 +43,7 @@ Scripted version of the phases below. Install Debian first ([Phase 1, step 1](#1
 | 1 | `enp1s0` | Management network (SSH) |
 | 2 | `enp2s0` | Monitored device |
 | 3 | `enp3s0` | Router or switch |
+| 4 | `enp4s0` | Analyzer computer (optional, see Step 6) |
 
 If your interfaces have different names, change them in `scripts/` and `systemd/` before starting.
 
@@ -90,6 +91,14 @@ systemctl status wirelens-capture --no-pager
 sudo ls -lh /var/lib/wirelens/captures/
 ```
 
+### Step 6 — Mirror to an External Analyzer (Optional)
+
+```bash
+sudo ./scripts/06-setup-external-mirror.sh
+```
+
+> Connect only a computer to port 4. Connecting it to a switch or router would send the copied traffic back into the network.
+
 ### Repository Files
 
 | File | Purpose |
@@ -99,6 +108,7 @@ sudo ls -lh /var/lib/wirelens/captures/
 | `scripts/03-setup-mirror.sh` | Creates `mon0` and the local mirror |
 | `scripts/04-install-network-service.sh` | Installs `wirelens-net.service` |
 | `scripts/05-install-capture.sh` | Installs continuous capture and cleanup |
+| `scripts/06-setup-external-mirror.sh` | Mirrors the traffic to `enp4s0` (optional) |
 | `scripts/wirelens-prune` | Deletes the oldest captures above 150 GB |
 | `systemd/` | Service and timer units used by the scripts |
 
@@ -382,6 +392,68 @@ sudo ovs-vsctl list Mirror
 sudo tcpdump -ni mon0 -c 5
 ```
 
+### 7. Mirror to an External Analyzer (Optional)
+
+Sends the same traffic as `mon0` out through `enp4s0`, so another computer can analyze it. Both mirrors work at the same time.
+
+- Connect only a computer to this port, never a switch or router.
+- The port is receive-only for the analyzer: it provides no IP address or internet access.
+- Copies are limited to 1 Gbps. If both directions together exceed that, some copies are lost, but the real traffic is not.
+- Anyone connected to this port can see the mirrored traffic.
+
+Disable IPv6 so WireLens does not send its own traffic to the analyzer:
+
+```bash
+echo 'net.ipv6.conf.enp4s0.disable_ipv6 = 1' \
+    | sudo tee -a /etc/sysctl.d/99-wirelens.conf
+
+sudo sysctl -p /etc/sysctl.d/99-wirelens.conf
+```
+
+Create the mirror. Run this command only once:
+
+```bash
+sudo ovs-vsctl \
+    -- --may-exist add-port br-tap enp4s0 \
+    -- --id=@p2 get Port enp2s0 \
+    -- --id=@p3 get Port enp3s0 \
+    -- --id=@out get Port enp4s0 \
+    -- --id=@m create Mirror name=mirror-external \
+       select-src-port=@p2,@p3 output-port=@out \
+    -- add Bridge br-tap mirrors @m
+
+sudo ip link set enp4s0 up
+```
+
+Keep the port up after a reboot:
+
+```bash
+sudo mkdir -p /etc/systemd/system/wirelens-net.service.d
+sudo tee /etc/systemd/system/wirelens-net.service.d/external-mirror.conf >/dev/null <<'EOF'
+[Service]
+ExecStart=-ip link set enp4s0 up
+EOF
+sudo systemctl daemon-reload
+```
+
+Verify:
+
+```bash
+sudo ovs-vsctl list Mirror
+ip -s link show enp4s0
+```
+
+Remove the external mirror:
+
+```bash
+sudo ovs-vsctl \
+    -- --id=@m get Mirror mirror-external \
+    -- remove Bridge br-tap mirrors @m \
+    -- --if-exists del-port br-tap enp4s0
+sudo rm /etc/systemd/system/wirelens-net.service.d/external-mirror.conf
+sudo systemctl daemon-reload
+```
+
 ## Phase 4 — Automated Packet Capture
 
 > Captures contain private network traffic. Only monitor devices you are authorized to monitor, and never commit capture files to this repository.
@@ -529,7 +601,7 @@ A warning about a truncated file is normal if it is still being written.
 | DHCP Passthrough | ✅ Validated |
 | Gigabit Full-Duplex Connectivity | ✅ Validated |
 | Local Traffic Mirroring | ✅ Completed |
-| Physical Traffic Mirroring | 🟡 Pending |
+| Physical Traffic Mirroring | 🟡 Configured, analyzer test pending |
 | Persistent Interface Configuration | ✅ Completed |
 | Automated PCAP Recording | ✅ Completed |
 | Storage Rotation | ✅ Completed |
