@@ -657,6 +657,57 @@ sudo systemctl start wirelens-capture
 
 Two-way traffic at full speed and latency under load have not been measured.
 
+## Wi-Fi Lab
+
+WireLens can also record Wi-Fi devices. Connect an access point to the endpoint port, and everything its clients send to the network or the internet crosses the bridge. Nothing changes on the Qotom.
+
+Tested with a UniFi UAP-AC-Lite. It was adopted by its controller through the bridge, and traffic from a Wi-Fi device on a VLAN was captured on the external analyzer.
+
+### 1. Connect the Access Point
+
+```text
+Wi-Fi devices ))) Access point ── [POE  injector  LAN] ── enp2s0 ─ WireLens ─ enp3s0 ── Network
+```
+
+> **Warning:** Connect only the **LAN** side of the injector to WireLens. The UAP-AC-Lite injector is 24 V passive PoE: it always sends power on the **POE** side and can damage a normal Ethernet port.
+
+The Qotom does not supply PoE, so the access point needs its own injector. Use access point mode, not router mode. A router hides its clients behind one address and may hand out addresses on your network.
+
+### 2. Configure UniFi
+
+1. Adopt the access point. The controller must be reachable from the network on `enp3s0`.
+2. Create a Wi-Fi network for the lab, such as `WireLens-Lab`, and broadcast it only from this access point.
+3. Remove your other Wi-Fi networks from this access point, so other people's devices are not recorded.
+4. Turn off wireless meshing for this access point, so it cannot bypass the cable.
+
+Any network or VLAN works. If you use a VLAN, the switch port connected to `enp3s0` must allow it.
+
+### 3. Verify
+
+Connect a device to the lab Wi-Fi and replace `192.168.1.50` with its address:
+
+```bash
+sudo tcpdump -nn -e -i enp2s0 'host 192.168.1.50 or (vlan and host 192.168.1.50)'
+```
+
+Traffic on a VLAN shows its number on each line. A plain `host` filter misses it, which is why the filter includes `vlan`.
+
+### 4. Read MQTT Messages
+
+Many home sensors report to an MQTT broker. On port 1883 the messages are normally not encrypted:
+
+```bash
+sudo tshark -i enp2s0 -Y "mqtt.topic and ip.addr == 192.168.1.50" -T fields -e frame.time -e ip.src -e mqtt.topic -e mqtt.msg
+```
+
+> Captures can contain MQTT usernames and passwords. Do not share them.
+
+### Limits
+
+- Traffic between two devices on the same access point does not reach the cable, so it is not recorded.
+- Devices connected to other access points are recorded only when they talk to something behind `enp2s0`.
+- To monitor a wired device and the access point together, connect both to a switch on `enp2s0`. Do not connect that switch to the rest of the network, because that creates a loop.
+
 ## Dashboard
 
 `wirelens` shows the interfaces, live traffic, services, capture files and disk usage. It asks for `sudo` when needed.
@@ -674,13 +725,17 @@ wirelens help         # tcpdump, tshark and termshark examples
 | `2` | Turn the local copy (`mon0`) on or off. Turning it off also stops recording |
 | `3` | Turn the physical port (`enp4s0`) on or off |
 | `4` | Turn automatic cleanup on or off |
-| `c` | List captures and show commands for the selected file |
+| `a` | Archive: stop recording, turn off `mon0` and move all captures to a dated folder. Press `1` to start again |
+| `c` | List captures, including archived ones, and show commands for the selected file |
+| `f` | Instructions, in Spanish, for recording on the computer connected to port 4 |
 | `h` | Show traffic commands |
 | `t` | Choose the refresh time, from 1 to 60 seconds. It is remembered |
 | `r` | Refresh now |
 | `q` | Back or quit |
 
-Changes ask for confirmation and remain after a reboot. The bridge cannot be turned off here, because that would disconnect the monitored device.
+Changes ask for confirmation and remain after a reboot. Archives are stored in `/var/lib/wirelens/archive`. The automatic cleanup never deletes them and they do not count toward the 150 GB limit, so remove old ones manually.
+
+The bridge cannot be turned off here, because that would disconnect the monitored device.
 
 ## Implementation Status
 
@@ -699,6 +754,7 @@ Changes ask for confirmation and remain after a reboot. The bridge cannot be tur
 | Storage Rotation | ✅ Completed |
 | Terminal Dashboard | ✅ Completed |
 | Packet Loss Validation | ✅ Completed at 900 Mbps, one direction |
+| Wi-Fi Lab (UniFi access point) | ✅ Validated |
 | Two-Way and Latency Benchmarking | ⏳ Planned |
 
 > Open vSwitch stores bridge configuration persistently in its database. Interface activation is handled by `wirelens-net.service`.

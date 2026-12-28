@@ -17,6 +17,7 @@ ENDPOINT, UPLINK, MONITOR, EXTERNAL = "enp2s0", "enp3s0", "mon0", "enp4s0"
 INTERFACES = [("enp1s0", "SSH"), (ENDPOINT, "Endpoint"), (UPLINK, "Router"),
               (MONITOR, "Copy"), (EXTERNAL, "Analyzer")]
 CAPTURE_DIR = "/var/lib/wirelens/captures"
+ARCHIVE_DIR = "/var/lib/wirelens/archive"  # Never touched by the cleanup
 CAPTURE_LIMIT = 150_000_000_000  # Same limit as wirelens-prune
 CAPTURE_UNIT = "wirelens-capture.service"
 PRUNE_TIMER = "wirelens-prune.timer"
@@ -116,20 +117,29 @@ def current_mirrors():
     return found
 
 
-def captures():
-    """Recorded files, newest first: (name, size, mtime)."""
-    files = []
+def captures(folder=None):
+    """Recorded files, newest first: (name, size, mtime, folder)."""
+    folder, files = folder or CAPTURE_DIR, []
     try:
-        for entry in os.scandir(CAPTURE_DIR):
+        for entry in os.scandir(folder):
             if entry.name.endswith((".pcapng", ".pcap")):
                 try:
                     st = entry.stat()
                 except FileNotFoundError:  # Deleted by the cleanup meanwhile
                     continue
-                files.append((entry.name, st.st_size, st.st_mtime))
+                files.append((entry.name, st.st_size, st.st_mtime, folder))
     except OSError:
         pass
     return sorted(files, key=lambda f: f[2], reverse=True)
+
+
+def archived():
+    """Files in every archive folder, newest first."""
+    try:
+        folders = [entry.path for entry in os.scandir(ARCHIVE_DIR) if entry.is_dir()]
+    except OSError:
+        return []
+    return sorted((f for folder in folders for f in captures(folder)), key=lambda f: f[2], reverse=True)
 
 
 def link(name):
@@ -195,7 +205,7 @@ class Collector:
         else:
             s["bridge"] = ("on", "protected")
 
-        s["captures"] = captures()
+        s["captures"], s["archived"] = captures(), archived()
         try:
             s["disk"] = shutil.disk_usage(CAPTURE_DIR if os.path.isdir(CAPTURE_DIR) else "/")
         except OSError:
@@ -272,6 +282,23 @@ def set_clean(on):
     must("systemctl", "enable" if on else "disable", "--now", PRUNE_TIMER)
     if not on:
         run("systemctl", "reset-failed", PRUNE_UNIT)
+
+
+def archive():
+    """Stop recording and the mon0 copy, then move every capture to a dated folder."""
+    current_mirrors()  # Fail before changing anything if Open vSwitch is down
+    if unit(CAPTURE_UNIT)[0] not in ("off", "missing"):
+        set_record(False)
+    set_mon0(False)
+    folder = os.path.join(ARCHIVE_DIR, time.strftime("%Y-%m-%d_%H%M%S"))
+    os.makedirs(ARCHIVE_DIR, mode=0o700, exist_ok=True)
+    os.mkdir(folder, 0o700)
+    for name, *_ in captures():
+        try:
+            os.rename(os.path.join(CAPTURE_DIR, name), os.path.join(folder, name))
+        except FileNotFoundError:  # Deleted by the cleanup meanwhile
+            pass
+    return folder
 
 
 SWITCHES = {"1": ("record", "Record to disk", set_record),
@@ -385,11 +412,38 @@ def dashboard(s, interval=None):
             [(f" {'Current' if recording else 'Latest':<8} ", GRAY), (latest, GREEN if recording and files else None)],
             [(" Used     ", GRAY), *bar(used / CAPTURE_LIMIT, 24, over),
              (f"  {size(used)}", BOLD), (f" of {size(CAPTURE_LIMIT)}", None)]]
+    if s["archived"]:
+        rows[-1].append((f"   {size(sum(f[1] for f in s['archived']))} archived", YELLOW))
     if s["disk"]:
         disk = s["disk"]
         full = 1 - disk.free / disk.total
         rows.append([(" Disk     ", GRAY), *bar(full, 24, level(full)), (f"  {size(disk.free)}", BOLD), (" free", None)])
     return lines + box("CAPTURES", rows)
+
+
+def physical_lines():
+    """Instructions in Spanish. No borders, so the commands can be copied."""
+    text = [("GUARDAR EN EL EQUIPO FÍSICO", TITLE),
+            ("Ejecuta esto en la computadora conectada al puerto 4. El [3] debe estar activo.", GRAY),
+            ("", None),
+            ("1. Prepara la carpeta y mira cuánto espacio tienes:", KEY),
+            ("", None),
+            ("sudo apt install -y wireshark-common tshark tmux", None),
+            ("mkdir -p ~/wirelens-captures", None),
+            ("df -h ~", None),
+            ("", None),
+            ("2. Empieza a grabar. tmux permite que siga aunque cierres la terminal:", KEY),
+            ("", None),
+            ("tmux new -s wirelens", None),
+            ("", None),
+            ("   Ya dentro de tmux (la primera línea busca el adaptador USB):", GRAY),
+            ("", None),
+            ("i=$(ls /sys/class/net | grep '^enx' | head -1); echo \"$i\"", None),
+            ("sudo dumpcap -q -B 128 -i \"$i\" -b filesize:500000 -b files:100 \\", None),
+            ("  -w ~/wirelens-captures/externo.pcapng", None),
+            ("", None),
+            ("   Conserva los últimos 100 archivos de 500 MB: 50 GB como máximo.", GRAY)]
+    return [[line] for line in text]
 
 
 def help_lines(path=None):
@@ -405,7 +459,8 @@ def help_lines(path=None):
                 "sudo tcpdump -nn -i mon0 'udp port 53'",
                 "sudo tshark -i mon0 -Y dns",
                 "sudo termshark -i mon0")
-    section("CHOOSE A FILE", f"f={shlex.quote(path or CAPTURE_DIR + '/FILE.pcapng')}")
+    folder, name = os.path.split(path or f"{CAPTURE_DIR}/FILE.pcapng")
+    section("CHOOSE A FILE", f"d={shlex.quote(folder)}", f'f="$d"/{shlex.quote(name)}')
     section("READ IT",
             "sudo tcpdump -nn -tttt -r \"$f\" | less",
             "sudo tcpdump -nn -tttt -r \"$f\" 'udp port 1194'",
@@ -482,7 +537,7 @@ class App:
         due = time.monotonic() + 1  # Second sample soon, to show real rates
         message, style = "", None
         while True:
-            keys = "1-4 on/off   c captures   h help   t refresh time   r refresh now   q quit"
+            keys = "1-4 on/off  a archive  c captures  f save on PC  h help  t time  r now  q quit"
             self.draw(dashboard(state, self.interval), message or keys, style or (None if message else KEY))
             key = self.key(max(0, int((due - time.monotonic()) * 1000)))
             if key == "q":
@@ -493,6 +548,10 @@ class App:
                 self.scroll(help_lines())
             elif key == "c":
                 self.browse()
+            elif key == "f":
+                self.scroll(physical_lines())
+            elif key == "a":
+                message, style = self.archive(state)
             elif key == "t":
                 message, style = self.choose_refresh(state)
                 due = time.monotonic() + self.interval
@@ -500,9 +559,25 @@ class App:
                 continue
             elif key != -1:
                 message, style = "", None
-            if key in SWITCHES or key == "r" or time.monotonic() >= due:
+            if key in SWITCHES or key in ("a", "r") or time.monotonic() >= due:
                 state = self.collector.collect()
                 due = time.monotonic() + self.interval
+
+    def archive(self, state):
+        files = captures()
+        if not files:
+            return "There are no captures to archive", YELLOW
+        total = size(sum(f[1] for f in files))
+        self.draw(dashboard(state, self.interval),
+                  f"Archive {len(files)} files ({total}) and turn off 1 and 2? [y/n]", YELLOW)
+        if self.key() not in ("y", "Y"):
+            return "Cancelled", None
+        self.draw(dashboard(state, self.interval), "Working...", YELLOW)
+        try:
+            folder = archive()
+        except (ActionError, OSError) as error:
+            return f"Error: {error}", RED
+        return f"Archived as {os.path.basename(folder)}. Press 1 when you want to start again.", GREEN
 
     def choose_refresh(self, state):
         options = "  ".join(f"[{key}] {seconds}s" for key, seconds in REFRESH_CHOICES.items())
@@ -541,26 +616,28 @@ class App:
             top = max(0, min(top, len(lines) - page))
             self.draw(lines[top:], "up/down scroll   q back")
             key = self.key()
-            if key in ("q", "h", "\x1b"):
+            if key in ("q", "h", "f", "\x1b"):
                 return
             top += {curses.KEY_DOWN: 1, "j": 1, curses.KEY_UP: -1, "k": -1,
                     curses.KEY_NPAGE: page, " ": page, curses.KEY_PPAGE: -page}.get(key, 0)
 
     def browse(self):
-        files, index = captures(), 0
+        current = captures()
+        files, index = current + archived(), 0
         while True:
             page = max(1, self.screen.getmaxyx()[0] - 3)
             first = index // page * page
-            rows = [[(f" {name[:42]:<42} {size(n):>9}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(when))} ",
+            rows = [[(f" {'[A]' if i >= len(current) else '   '} {name[:40]:<40} {size(n):>9}  "
+                      f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(when))} ",
                       SELECTED if i == index else None)]
-                    for i, (name, n, when) in enumerate(files[first:first + page], first)]
-            self.draw(box(f"CAPTURES ({len(files)})", rows or [[(" No captures yet", GRAY)]]),
+                    for i, (name, n, when, _) in enumerate(files[first:first + page], first)]
+            self.draw(box(f"CAPTURES ({len(files)}) · [A] = archived", rows or [[(" No captures yet", GRAY)]]),
                       "up/down select   enter show commands   q back")
             key = self.key()
             if key in ("q", "c", "\x1b"):
                 return
             if key in ("\n", "\r", curses.KEY_ENTER) and files:
-                self.scroll(help_lines(f"{CAPTURE_DIR}/{files[index][0]}"))
+                self.scroll(help_lines(f"{files[index][3]}/{files[index][0]}"))
             index += {curses.KEY_DOWN: 1, "j": 1, curses.KEY_UP: -1, "k": -1,
                       curses.KEY_NPAGE: page, curses.KEY_PPAGE: -page}.get(key, 0)
             index = max(0, min(index, len(files) - 1))
