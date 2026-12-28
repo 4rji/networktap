@@ -663,6 +663,8 @@ WireLens can also record Wi-Fi devices. Connect an access point to the endpoint 
 
 Tested with a UniFi UAP-AC-Lite. It was adopted by its controller through the bridge, and traffic from a Wi-Fi device on a VLAN was captured on the external analyzer.
 
+![UniFi access point, its injector and WireLens](https://docs.4rji.com/img/networktap/IMG_2624.webp)
+
 ### 1. Connect the Access Point
 
 ```text
@@ -697,14 +699,22 @@ Traffic on a VLAN shows its number on each line. A plain `host` filter misses it
 Many home sensors report to an MQTT broker. On port 1883 the messages are normally not encrypted:
 
 ```bash
-sudo tshark -i enp2s0 -Y "mqtt.topic and ip.addr == 192.168.1.50" -T fields -e frame.time -e ip.src -e mqtt.topic -e mqtt.msg
+sudo tshark -l -i enp2s0 -Y "mqtt.topic and ip.addr == 192.168.1.50" \
+    -T fields -e mqtt.topic -e mqtt.msg 2>/dev/null | python3 -u -c '
+import sys
+for line in sys.stdin:
+    topics, msgs = line.rstrip("\n").split("\t")
+    for t, m in zip(topics.split(","), msgs.split(",")):
+        print(t, bytes.fromhex(m).decode(errors="replace"))'
 ```
+
+`tshark` prints each message in hexadecimal. The Python part turns it back into text. Tested with Wi-Fi room sensors that publish JSON.
 
 > Captures can contain MQTT usernames and passwords. Do not share them.
 
 ### Limits
 
-- Traffic between two devices on the same access point does not reach the cable, so it is not recorded.
+- Traffic between two devices on the same access point does not reach the cable, so it is not recorded. To see sensors talking to an MQTT server, connect the server by cable or to another access point, outside `enp2s0`.
 - Devices connected to other access points are recorded only when they talk to something behind `enp2s0`.
 - To monitor a wired device and the access point together, connect both to a switch on `enp2s0`. Do not connect that switch to the rest of the network, because that creates a loop.
 
