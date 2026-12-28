@@ -1,0 +1,11 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "WireLens",
+  "outputfilename": "WireLens",
+  "wailsjsdir": "./frontend",
+  "info": {
+    "productName": "WireLens",
+    "productVersion": "1.0.0",
+    "comments": "WireLens dashboard over SSH"
+  }
+}

@@ -120,6 +120,7 @@ wirelens
 | `scripts/wirelens` | Terminal dashboard |
 | `scripts/wirelens-prune` | Deletes the oldest captures above 150 GB |
 | `systemd/` | Service and timer units used by the scripts |
+| `app/` | [Mac app](app/README.md): the dashboard over SSH |
 
 The following phases explain the same installation manually, command by command.
 
@@ -747,6 +748,12 @@ Changes ask for confirmation and remain after a reboot. Archives are stored in `
 
 The bridge cannot be turned off here, because that would disconnect the monitored device.
 
+### Mac App
+
+[`app/`](app/README.md) is the same dashboard as a desktop app that connects over SSH. It adds live charts and downloads captures to the Mac.
+
+![WireLens for Mac](app/screenshots/dashboard.png)
+
 ## Implementation Status
 
 | Phase | Status |
@@ -763,6 +770,7 @@ The bridge cannot be turned off here, because that would disconnect the monitore
 | Automated PCAP Recording | ✅ Completed |
 | Storage Rotation | ✅ Completed |
 | Terminal Dashboard | ✅ Completed |
+| Mac App | 🧪 Tested on Linux against a lab server, not yet on a Mac |
 | Packet Loss Validation | ✅ Completed at 900 Mbps, one direction |
 | Wi-Fi Lab (UniFi access point) | ✅ Validated |
 | Two-Way and Latency Benchmarking | ⏳ Planned |

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WireLens</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>WireLens</h1>
+    <p id="summary" class="status" hidden></p>
+    <p id="meta"></p>
+    <nav id="tools" hidden>
+      <button data-key="h">Commands</button>
+      <button data-key="f">Record on PC</button>
+      <label>Every <select id="refresh"></select></label>
+      <button id="disconnect">Disconnect</button>
+    </nav>
+  </header>
+
+  <main id="login" hidden>
+    <form id="form" class="card" autocomplete="off" spellcheck="false">
+      <h2>Connect to a WireLens server</h2>
+      <label class="wide">Server
+        <input name="host" placeholder="192.168.1.10, or a name in ~/.ssh/config" autocapitalize="off" autocorrect="off" required>
+      </label>
+      <label>User <input name="user" placeholder="From ~/.ssh/config" autocapitalize="off" autocorrect="off"></label>
+      <label>Port <input name="port" type="number" min="1" max="65535" placeholder="22"></label>
+      <fieldset class="wide">
+        <legend>Log in with</legend>
+        <label><input type="radio" name="auth" value="auto" checked> SSH keys</label>
+        <label><input type="radio" name="auth" value="key"> Key file</label>
+        <label><input type="radio" name="auth" value="password"> Password</label>
+      </fieldset>
+      <label class="wide" data-auth="key">Key file
+        <span class="join"><input name="keyFile" autocapitalize="off" autocorrect="off"><button type="button" id="choose">Choose…</button></span>
+      </label>
+      <label class="wide" data-auth="key password"><span id="secret-label">Password</span> <input name="secret" type="password"></label>
+      <label class="wide">Sudo password <input name="sudoPassword" type="password">
+        <small id="sudo-help"></small>
+      </label>
+      <p id="login-error" class="wide error" role="alert"></p>
+      <button class="primary wide" id="connect">Connect</button>
+      <small class="wide">Passwords are kept in memory only, never saved.</small>
+    </form>
+  </main>
+
+  <main id="dashboard" hidden>
+    <p id="lost" class="banner" role="alert" hidden></p>
+    <section class="card">
+      <div class="title">
+        <h2>Interfaces</h2>
+        <p class="legend"><i class="rx"></i>RX <i class="tx"></i>TX <span id="window"></span></p>
+      </div>
+      <div id="interfaces"></div>
+    </section>
+    <div class="columns">
+      <section class="card">
+        <h2>Services</h2>
+        <div id="services"></div>
+      </section>
+      <section class="card">
+        <div class="title">
+          <h2>Captures</h2>
+          <p><button data-key="c">Browse</button> <button data-key="a">Archive all…</button></p>
+        </div>
+        <dl id="captures"></dl>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="ask">
+    <p></p>
+    <menu><button value="">Cancel</button><button value="yes" class="primary"></button></menu>
+  </dialog>
+  <dialog id="sheet">
+    <div class="title"><h2></h2><button value="">Close</button></div>
+    <div class="body" tabindex="-1"></div>
+  </dialog>
+  <div id="tooltip" hidden></div>
+  <p id="message" role="status"></p>
+</body>
+</html>
