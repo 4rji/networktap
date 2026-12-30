@@ -372,8 +372,14 @@ def summary(s):
         return "Disk almost full", RED
     if services["record"][0] != "on":
         return "Traffic flows, recording is off", YELLOW
+    if services["mon0"][0] != "on":
+        return "Recorder running without the local mirror", RED
     if services["clean"][0] != "on":
         return "Recording without cleanup", YELLOW
+    if services["port"][0] != "on":
+        return "Recording locally, external mirror is off", GREEN
+    if s["links"][EXTERNAL][0] != "UP":
+        return f"Recording locally, check {EXTERNAL} cable", YELLOW
     return "Everything is running", GREEN
 
 
@@ -429,18 +435,15 @@ def physical_lines():
             ("1. Prepara la carpeta y mira cuánto espacio tienes:", KEY),
             ("", None),
             ("sudo apt install -y wireshark-common tshark tmux", None),
-            ("mkdir -p ~/wirelens-captures", None),
-            ("df -h ~", None),
+            ("sudo install -d -o root -g root -m 0700 /var/lib/wirelens/external", None),
+            ("sudo df -h /var/lib/wirelens/external", None),
             ("", None),
             ("2. Empieza a grabar. tmux permite que siga aunque cierres la terminal:", KEY),
             ("", None),
             ("tmux new -s wirelens", None),
             ("", None),
-            ("   Ya dentro de tmux (la primera línea busca el adaptador USB):", GRAY),
-            ("", None),
-            ("i=$(ls /sys/class/net | grep '^enx' | head -1); echo \"$i\"", None),
-            ("sudo dumpcap -q -B 128 -i \"$i\" -b filesize:500000 -b files:100 \\", None),
-            ("  -w ~/wirelens-captures/externo.pcapng", None),
+            ("sudo dumpcap -q -B 128 -i Interface_name -b filesize:500000 -b files:100 \\", None),
+            ("  -w /var/lib/wirelens/external/externo.pcapng", None),
             ("", None),
             ("   Conserva los últimos 100 archivos de 500 MB: 50 GB como máximo.", GRAY)]
     return [[line] for line in text]
@@ -537,13 +540,16 @@ class App:
         due = time.monotonic() + 1  # Second sample soon, to show real rates
         message, style = "", None
         while True:
-            keys = "1-4 on/off  a archive  c captures  f save on PC  h help  t time  r now  q quit"
+            keys = "1-4 toggle  A all on  a archive  c files  f PC  h help  t time  r now  q quit"
             self.draw(dashboard(state, self.interval), message or keys, style or (None if message else KEY))
             key = self.key(max(0, int((due - time.monotonic()) * 1000)))
             if key == "q":
                 return
             if key in SWITCHES:
                 message, style = self.switch(key, state)
+            elif key == "A":
+                state, message, style = self.enable_all(state)
+                due = time.monotonic() + self.interval
             elif key == "h":
                 self.scroll(help_lines())
             elif key == "c":
@@ -562,6 +568,35 @@ class App:
             if key in SWITCHES or key in ("a", "r") or time.monotonic() >= due:
                 state = self.collector.collect()
                 due = time.monotonic() + self.interval
+
+    def enable_all(self, state):
+        self.draw(dashboard(state, self.interval),
+                  "Start recording, both mirrors and cleanup? Port 4 to analyzer only. [y/n]", YELLOW)
+        if self.key() not in ("y", "Y"):
+            return state, "Cancelled", None
+        self.draw(dashboard(state, self.interval), "Enabling 1-4...", YELLOW)
+        services = self.collector.collect()["services"]
+        # Starting the recorder also enables mon0. Leave an active recorder alone.
+        first = "2" if services["record"][0] == "on" else "1"
+        errors = []
+        for number in (first, "3", "4"):
+            key, label, action = SWITCHES[number]
+            if services[key][0] == "on":
+                continue
+            try:
+                action(True)
+            except (ActionError, OSError) as error:
+                errors.append(f"{label}: {error}")
+
+        state = self.collector.collect()
+        if errors:
+            return state, "Error: " + "; ".join(errors), RED
+        inactive = [label for key, label, _ in SWITCHES.values() if state["services"][key][0] != "on"]
+        if inactive:
+            return state, "Inactive: " + ", ".join(inactive), RED
+        if state["links"][EXTERNAL][0] != "UP":
+            return state, f"Recording locally. Check the analyzer cable on {EXTERNAL}.", YELLOW
+        return state, "Recording, both mirrors and cleanup are active.", GREEN
 
     def archive(self, state):
         files = captures()

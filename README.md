@@ -736,6 +736,7 @@ wirelens help         # tcpdump, tshark and termshark examples
 | `2` | Turn the local copy (`mon0`) on or off. Turning it off also stops recording |
 | `3` | Turn the physical port (`enp4s0`) on or off |
 | `4` | Turn automatic cleanup on or off |
+| `A` | Enable all four options with one confirmation. Start local recording, mirror both directions to `mon0` and port 4, and enable the 150 GB cleanup. Connect only an analyzer to port 4. |
 | `a` | Archive: stop recording, turn off `mon0` and move all captures to a dated folder. Press `1` to start again |
 | `c` | List captures, including archived ones, and show commands for the selected file |
 | `f` | Instructions, in Spanish, for recording on the computer connected to port 4 |
