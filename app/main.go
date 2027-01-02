@@ -22,7 +22,7 @@ func main() {
 	}
 	app := &App{}
 	err = wails.Run(&options.App{
-		Title:            "WireLens",
+		Title:            "WireLens Network TAP",
 		Width:            1080,
 		Height:           800,
 		MinWidth:         760,

@@ -1,10 +1,10 @@
 {
   "$schema": "https://wails.io/schemas/config.v2.json",
-  "name": "WireLens",
+  "name": "WireLens Network TAP",
   "outputfilename": "WireLens",
   "wailsjsdir": "./frontend",
   "info": {
-    "productName": "WireLens",
+    "productName": "WireLens Network TAP",
     "productVersion": "1.0.0",
     "comments": "WireLens dashboard over SSH"
   }

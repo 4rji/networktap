@@ -1,4 +1,4 @@
-# <img src="build/appicon.png" width="56" align="center" alt=""> WireLens for Mac
+# <img src="build/appicon.png" width="56" align="center" alt=""> WireLens Network TAP for Mac
 
 The [`wirelens`](../scripts/wirelens) dashboard as a desktop app. It runs on your Mac and controls the WireLens server over SSH.
 
